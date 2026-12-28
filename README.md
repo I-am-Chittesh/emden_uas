@@ -4,8 +4,7 @@ A simulation of an autonomous 2-DOF Counter-UAS (C-UAS) kinetic intercept turret
 
 ## Current Status
 ```
-planning and finalising
-CAD modelling 
+Modelling Phase done init repo
 last updated on 28th December 2026
 ```
 
