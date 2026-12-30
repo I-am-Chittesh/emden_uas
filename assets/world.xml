@@ -8,29 +8,58 @@ world file for emden in mujuco
 
   <visual>
     <global offwidth="640" offheight="480"/>
-    <headlight diffuse="0.7 0.7 0.7" ambient="0.35 0.35 0.35" specular="0.2 0.2 0.2"/>
+    <headlight diffuse="0.72 0.74 0.78" ambient="0.34 0.36 0.40" specular="0.25 0.25 0.25"/>
+    <rgba haze="0.18 0.24 0.32 1"/>
   </visual>
 
   <asset>
+    <!-- Tactical steel-twilight skybox: military aesthetic + clean drone silhouette contrast -->
     <texture type="skybox" builtin="gradient" width="512" height="512"
-             rgb1="0.48 0.66 0.88" rgb2="0.12 0.18 0.28"/>
+             rgb1="0.34 0.45 0.58" rgb2="0.08 0.11 0.16"/>
     <texture name="grid" type="2d" builtin="checker" width="512" height="512"
-             rgb1="0.16 0.18 0.21" rgb2="0.23 0.26 0.29"/>
-    <material name="grid_mat" texture="grid" texrepeat="30 30" reflectance="0.08"/>
-    <material name="tracer_mat" rgba="1.0 0.75 0.15 1" emission="0.95" specular="0.1"/>
+             rgb1="0.11 0.12 0.14" rgb2="0.15 0.17 0.20"/>
+    <material name="grid_mat" texture="grid" texrepeat="45 45" reflectance="0.06"/>
+
+    <material name="pad_concrete" rgba="0.24 0.26 0.28 1" specular="0.1"/>
+    <material name="pad_hazard"   rgba="0.82 0.55 0.08 1" specular="0.2"/>
+    <material name="barrier_mat"  rgba="0.22 0.24 0.26 1" specular="0.15"/>
+    <material name="beacon_red"   rgba="1.0 0.18 0.10 1" emission="1.0"/>
+    <material name="tracer_mat"   rgba="1.0 0.82 0.22 1" emission="1.0" specular="0.1"/>
 
     <!-- Skydio X2 single-instanced mesh & texture -->
     <texture name="x2_tex" type="2d" file="dronemodels/assets/X2_lowpoly_texture_SpinningProps_1024.png"/>
-    <material name="x2_mat" texture="x2_tex" specular="0.3" shininess="0.3"/>
+    <material name="x2_mat" texture="x2_tex" specular="0.35" shininess="0.35"/>
     <mesh name="x2_mesh" file="dronemodels/assets/X2_lowpoly.obj" scale="0.01 0.01 0.01"/>
   </asset>
 
   <worldbody>
-    <light pos="0 0 25" dir="0 0 -1" diffuse="0.85 0.85 0.85"/>
-    <!-- conaffinity="3" collides with default bodies (bit 1) and tracers (bit 2) -->
+    <light pos="12 10 26" dir="-0.35 -0.30 -1" diffuse="0.90 0.90 0.88" castshadow="true"/>
+    <light pos="-14 -12 18" dir="0.45 0.35 -1" diffuse="0.35 0.42 0.52" castshadow="false"/>
+
+    <!-- Tarmac proving ground (collides with drones bit 1 & tracers bit 2) -->
     <geom name="ground" type="plane" size="120 120 0.1" material="grid_mat" contype="1" conaffinity="3"/>
 
-    <!-- Reusable 6-drone swarm pool (parked outside radar range until spawned) -->
+    <!-- Defense Compound Props (visual-only so physics/turret stay unobstructed) -->
+    <geom name="turret_pad_outer" type="cylinder" pos="0 0 0.001" size="1.05 0.001" material="pad_hazard"   contype="0" conaffinity="0"/>
+    <geom name="turret_pad_inner" type="cylinder" pos="0 0 0.002" size="0.95 0.001" material="pad_concrete" contype="0" conaffinity="0"/>
+
+    <!-- Perimeter defense posts with aviation beacons at 18m -->
+    <geom name="post_n"  type="cylinder" pos="0 18 1.2"   size="0.10 1.2" material="barrier_mat" contype="0" conaffinity="0"/>
+    <geom name="beac_n"  type="sphere"   pos="0 18 2.48"  size="0.11"     material="beacon_red"  contype="0" conaffinity="0"/>
+    <geom name="post_s"  type="cylinder" pos="0 -18 1.2"  size="0.10 1.2" material="barrier_mat" contype="0" conaffinity="0"/>
+    <geom name="beac_s"  type="sphere"   pos="0 -18 2.48" size="0.11"     material="beacon_red"  contype="0" conaffinity="0"/>
+    <geom name="post_e"  type="cylinder" pos="18 0 1.2"   size="0.10 1.2" material="barrier_mat" contype="0" conaffinity="0"/>
+    <geom name="beac_e"  type="sphere"   pos="18 0 2.48"  size="0.11"     material="beacon_red"  contype="0" conaffinity="0"/>
+    <geom name="post_w"  type="cylinder" pos="-18 0 1.2"  size="0.10 1.2" material="barrier_mat" contype="0" conaffinity="0"/>
+    <geom name="beac_w"  type="sphere"   pos="-18 0 2.48" size="0.11"     material="beacon_red"  contype="0" conaffinity="0"/>
+
+    <!-- Tactical perimeter blast barriers -->
+    <geom name="wall_ne" type="box" pos="13 13 0.55"  euler="0 0 -0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
+    <geom name="wall_nw" type="box" pos="-13 13 0.55" euler="0 0  0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
+    <geom name="wall_se" type="box" pos="13 -13 0.55" euler="0 0  0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
+    <geom name="wall_sw" type="box" pos="-13 -13 0.55" euler="0 0 -0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
+
+    <!-- Reusable 6-drone swarm pool -->
     <body name="drone_0" pos="80 80 0.08">
       <freejoint name="drone_0_joint"/>
       <geom name="drone_0_vis" type="mesh" mesh="x2_mesh" material="x2_mat" quat="0 0 1 1" contype="0" conaffinity="0" mass="0"/>
@@ -62,23 +91,23 @@ world file for emden in mujuco
       <geom name="drone_5_col" type="box" size="0.22 0.22 0.08" pos="0 0 0.05" mass="1.325" rgba="0 0 0 0"/>
     </body>
 
-    <!-- Reusable 16-round kinetic tracer pool (contype=2, conaffinity=0: ground only, swept hits in Python) -->
-    <body name="proj_0"  pos="90 -90 0.05"><freejoint name="proj_0_joint"/><geom name="proj_0_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_1"  pos="91 -90 0.05"><freejoint name="proj_1_joint"/><geom name="proj_1_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_2"  pos="92 -90 0.05"><freejoint name="proj_2_joint"/><geom name="proj_2_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_3"  pos="93 -90 0.05"><freejoint name="proj_3_joint"/><geom name="proj_3_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_4"  pos="94 -90 0.05"><freejoint name="proj_4_joint"/><geom name="proj_4_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_5"  pos="95 -90 0.05"><freejoint name="proj_5_joint"/><geom name="proj_5_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_6"  pos="96 -90 0.05"><freejoint name="proj_6_joint"/><geom name="proj_6_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_7"  pos="97 -90 0.05"><freejoint name="proj_7_joint"/><geom name="proj_7_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_8"  pos="98 -90 0.05"><freejoint name="proj_8_joint"/><geom name="proj_8_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_9"  pos="99 -90 0.05"><freejoint name="proj_9_joint"/><geom name="proj_9_geom"  type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_10" pos="100 -90 0.05"><freejoint name="proj_10_joint"/><geom name="proj_10_geom" type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_11" pos="101 -90 0.05"><freejoint name="proj_11_joint"/><geom name="proj_11_geom" type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_12" pos="102 -90 0.05"><freejoint name="proj_12_joint"/><geom name="proj_12_geom" type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_13" pos="103 -90 0.05"><freejoint name="proj_13_joint"/><geom name="proj_13_geom" type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_14" pos="104 -90 0.05"><freejoint name="proj_14_joint"/><geom name="proj_14_geom" type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_15" pos="105 -90 0.05"><freejoint name="proj_15_joint"/><geom name="proj_15_geom" type="sphere" size="0.045" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <!-- Reusable 16-round elongated kinetic tracer capsules -->
+    <body name="proj_0"  pos="90 -90 0.05"><freejoint name="proj_0_joint"/><geom name="proj_0_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_1"  pos="91 -90 0.05"><freejoint name="proj_1_joint"/><geom name="proj_1_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_2"  pos="92 -90 0.05"><freejoint name="proj_2_joint"/><geom name="proj_2_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_3"  pos="93 -90 0.05"><freejoint name="proj_3_joint"/><geom name="proj_3_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_4"  pos="94 -90 0.05"><freejoint name="proj_4_joint"/><geom name="proj_4_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_5"  pos="95 -90 0.05"><freejoint name="proj_5_joint"/><geom name="proj_5_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_6"  pos="96 -90 0.05"><freejoint name="proj_6_joint"/><geom name="proj_6_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_7"  pos="97 -90 0.05"><freejoint name="proj_7_joint"/><geom name="proj_7_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_8"  pos="98 -90 0.05"><freejoint name="proj_8_joint"/><geom name="proj_8_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_9"  pos="99 -90 0.05"><freejoint name="proj_9_joint"/><geom name="proj_9_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_10" pos="100 -90 0.05"><freejoint name="proj_10_joint"/><geom name="proj_10_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_11" pos="101 -90 0.05"><freejoint name="proj_11_joint"/><geom name="proj_11_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_12" pos="102 -90 0.05"><freejoint name="proj_12_joint"/><geom name="proj_12_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_13" pos="103 -90 0.05"><freejoint name="proj_13_joint"/><geom name="proj_13_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_14" pos="104 -90 0.05"><freejoint name="proj_14_joint"/><geom name="proj_14_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_15" pos="105 -90 0.05"><freejoint name="proj_15_joint"/><geom name="proj_15_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
   </worldbody>
 
   <include file="emdenmodels/emden.xml"/>
