@@ -33,29 +33,28 @@ emden model
         <!-- Pod 1 (Independent Pitch) -->
         <body name="emden_wing1" pos="0 0 0">
           <joint name="pitch_wing1" type="hinge"
-                 pos="0.03789 0.26619 0.08217"
-                 axis="0 1 0"
-                 limited="true" range="-0.175 1.309" damping="0.5"/>
+                 pos="0.03789 -0.08217 0.26619"
+                 axis="1 0 0"
+                 limited="true" range="-0.175 1.309" damping="2.0"/>
           <geom type="mesh" mesh="wing1_mesh" material="dark_metal" mass="3.0"/>
           <camera name="cam_wing1"
-                  pos="0.19479 0.14022 -0.10563"
-                  xyaxes="0 1 0 0 0 1"
+                  pos="0.19479 0.10563 0.14022"
+                  xyaxes="1 0 0 0 0 1"
                   fovy="25"/>
         </body>
 
         <!-- Pod 2 (Independent Pitch) -->
         <body name="emden_wing2" pos="0 0 0">
           <joint name="pitch_wing2" type="hinge"
-                 pos="-0.03715 0.05186 0.05769"
-                 axis="0 1 0"
-                 limited="true" range="-0.175 1.309" damping="0.5"/>
+                 pos="-0.03715 -0.05769 0.26619"
+                 axis="1 0 0"
+                 limited="true" range="-0.175 1.309" damping="2.0"/>
           <geom type="mesh" mesh="wing2_mesh" material="dark_metal" mass="3.0"/>
           <camera name="cam_wing2"
-                  pos="-0.19479 0.13971 0.10532"
-                  xyaxes="0 -1 0 0 0 1"
+                  pos="-0.19479 -0.10532 0.13971"
+                  xyaxes="-1 0 0 0 0 1"
                   fovy="25"/>
         </body>
-      </body>
     </body>
   </worldbody>
 
