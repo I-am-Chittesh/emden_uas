@@ -34,7 +34,9 @@ emden model for mujoco
           <joint name="pitch_wing1" type="hinge"
                  pos="0.07000 0.00010 0.27111"
                  axis="0 -1 0"
-                 limited="true" range="-0.35 1.15" damping="1.5"/>
+                 limited="true" range="-0.45 0.55"
+                 solreflimit="0.005 1" solimplimit="0.95 0.99 0.001"
+                 damping="1.5"/>
           <geom name="wing1_geom" type="mesh" mesh="wing1_mesh" material="dark_metal" mass="3.0"/>
           <camera name="cam_wing1"
                   pos="0.22 0.0 0.35"
@@ -47,7 +49,9 @@ emden model for mujoco
           <joint name="pitch_wing2" type="hinge"
                  pos="-0.07004 -0.00039 0.27116"
                  axis="0 1 0"
-                 limited="true" range="-0.35 1.15" damping="1.5"/>
+                 limited="true" range="-0.45 0.55"
+                 solreflimit="0.005 1" solimplimit="0.95 0.99 0.001"
+                 damping="1.5"/>
           <geom name="wing2_geom" type="mesh" mesh="wing2_mesh" material="dark_metal" mass="3.0"/>
           <camera name="cam_wing2"
                   pos="-0.22 0.0 0.35"
