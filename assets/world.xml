@@ -1,0 +1,25 @@
+'''
+world file for emden in mujuco
+'''
+
+<mujoco model="emden_arena">
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+
+  <visual>
+    <global offwidth="640" offheight="480"/>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0.2 0.2 0.2"/>
+  </visual>
+
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="512" height="512"
+             rgb1="0.15 0.17 0.20" rgb2="0.22 0.25 0.28"/>
+    <material name="grid_mat" texture="grid" texrepeat="20 20" reflectance="0.1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 10" dir="0 0 -1" diffuse="0.8 0.8 0.8"/>
+    <geom name="ground" type="plane" size="50 50 0.1" material="grid_mat"/>
+  </worldbody>
+
+  <include file="emdenmodels/emden.xml"/>
+</mujoco>
