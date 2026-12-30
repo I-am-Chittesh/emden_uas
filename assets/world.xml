@@ -1,7 +1,6 @@
 '''
 world file for emden in mujuco
 '''
-
 <mujoco model="emden_arena">
   <compiler angle="radian" meshdir="." texturedir="."/>
   <option timestep="0.002" gravity="0 0 -9.81"/>
@@ -13,7 +12,6 @@ world file for emden in mujuco
   </visual>
 
   <asset>
-    <!-- Tactical steel-twilight skybox: military aesthetic + clean drone silhouette contrast -->
     <texture type="skybox" builtin="gradient" width="512" height="512"
              rgb1="0.34 0.45 0.58" rgb2="0.08 0.11 0.16"/>
     <texture name="grid" type="2d" builtin="checker" width="512" height="512"
@@ -36,10 +34,10 @@ world file for emden in mujuco
     <light pos="12 10 26" dir="-0.35 -0.30 -1" diffuse="0.90 0.90 0.88" castshadow="true"/>
     <light pos="-14 -12 18" dir="0.45 0.35 -1" diffuse="0.35 0.42 0.52" castshadow="false"/>
 
-    <!-- Tarmac proving ground (collides with drones bit 1 & tracers bit 2) -->
+    <!-- Tarmac proving ground -->
     <geom name="ground" type="plane" size="120 120 0.1" material="grid_mat" contype="1" conaffinity="3"/>
 
-    <!-- Defense Compound Props (visual-only so physics/turret stay unobstructed) -->
+    <!-- Defense Compound Props -->
     <geom name="turret_pad_outer" type="cylinder" pos="0 0 0.001" size="1.05 0.001" material="pad_hazard"   contype="0" conaffinity="0"/>
     <geom name="turret_pad_inner" type="cylinder" pos="0 0 0.002" size="0.95 0.001" material="pad_concrete" contype="0" conaffinity="0"/>
 
@@ -59,7 +57,7 @@ world file for emden in mujuco
     <geom name="wall_se" type="box" pos="13 -13 0.55" euler="0 0  0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
     <geom name="wall_sw" type="box" pos="-13 -13 0.55" euler="0 0 -0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
 
-    <!-- Reusable 6-drone swarm pool -->
+    <!-- Reusable 6-drone swarm pool (drone_5 carries cam_fpv for Red-Team Pilot mode) -->
     <body name="drone_0" pos="80 80 0.08">
       <freejoint name="drone_0_joint"/>
       <geom name="drone_0_vis" type="mesh" mesh="x2_mesh" material="x2_mat" quat="0 0 1 1" contype="0" conaffinity="0" mass="0"/>
@@ -89,25 +87,27 @@ world file for emden in mujuco
       <freejoint name="drone_5_joint"/>
       <geom name="drone_5_vis" type="mesh" mesh="x2_mesh" material="x2_mat" quat="0 0 1 1" contype="0" conaffinity="0" mass="0"/>
       <geom name="drone_5_col" type="box" size="0.22 0.22 0.08" pos="0 0 0.05" mass="1.325" rgba="0 0 0 0"/>
+      <!-- Red-Team FPV nose camera: looks forward (+X) tilted 10 deg downward -->
+      <camera name="cam_fpv" pos="0.24 0.0 0.08" xyaxes="0 -1 0 0.1736 0 0.9848" fovy="78"/>
     </body>
 
     <!-- Reusable 16-round elongated kinetic tracer capsules -->
-    <body name="proj_0"  pos="90 -90 0.05"><freejoint name="proj_0_joint"/><geom name="proj_0_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_1"  pos="91 -90 0.05"><freejoint name="proj_1_joint"/><geom name="proj_1_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_2"  pos="92 -90 0.05"><freejoint name="proj_2_joint"/><geom name="proj_2_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_3"  pos="93 -90 0.05"><freejoint name="proj_3_joint"/><geom name="proj_3_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_4"  pos="94 -90 0.05"><freejoint name="proj_4_joint"/><geom name="proj_4_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_5"  pos="95 -90 0.05"><freejoint name="proj_5_joint"/><geom name="proj_5_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_6"  pos="96 -90 0.05"><freejoint name="proj_6_joint"/><geom name="proj_6_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_7"  pos="97 -90 0.05"><freejoint name="proj_7_joint"/><geom name="proj_7_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_8"  pos="98 -90 0.05"><freejoint name="proj_8_joint"/><geom name="proj_8_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_9"  pos="99 -90 0.05"><freejoint name="proj_9_joint"/><geom name="proj_9_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_10" pos="100 -90 0.05"><freejoint name="proj_10_joint"/><geom name="proj_10_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_11" pos="101 -90 0.05"><freejoint name="proj_11_joint"/><geom name="proj_11_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_12" pos="102 -90 0.05"><freejoint name="proj_12_joint"/><geom name="proj_12_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_13" pos="103 -90 0.05"><freejoint name="proj_13_joint"/><geom name="proj_13_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_14" pos="104 -90 0.05"><freejoint name="proj_14_joint"/><geom name="proj_14_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
-    <body name="proj_15" pos="105 -90 0.05"><freejoint name="proj_15_joint"/><geom name="proj_15_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_0"  pos="90 -90 0.18"><freejoint name="proj_0_joint"/><geom name="proj_0_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_1"  pos="91 -90 0.18"><freejoint name="proj_1_joint"/><geom name="proj_1_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_2"  pos="92 -90 0.18"><freejoint name="proj_2_joint"/><geom name="proj_2_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_3"  pos="93 -90 0.18"><freejoint name="proj_3_joint"/><geom name="proj_3_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_4"  pos="94 -90 0.18"><freejoint name="proj_4_joint"/><geom name="proj_4_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_5"  pos="95 -90 0.18"><freejoint name="proj_5_joint"/><geom name="proj_5_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_6"  pos="96 -90 0.18"><freejoint name="proj_6_joint"/><geom name="proj_6_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_7"  pos="97 -90 0.18"><freejoint name="proj_7_joint"/><geom name="proj_7_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_8"  pos="98 -90 0.18"><freejoint name="proj_8_joint"/><geom name="proj_8_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_9"  pos="99 -90 0.18"><freejoint name="proj_9_joint"/><geom name="proj_9_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_10" pos="100 -90 0.18"><freejoint name="proj_10_joint"/><geom name="proj_10_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_11" pos="101 -90 0.18"><freejoint name="proj_11_joint"/><geom name="proj_11_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_12" pos="102 -90 0.18"><freejoint name="proj_12_joint"/><geom name="proj_12_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_13" pos="103 -90 0.18"><freejoint name="proj_13_joint"/><geom name="proj_13_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_14" pos="104 -90 0.18"><freejoint name="proj_14_joint"/><geom name="proj_14_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
+    <body name="proj_15" pos="105 -90 0.18"><freejoint name="proj_15_joint"/><geom name="proj_15_geom" type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
   </worldbody>
 
   <include file="emdenmodels/emden.xml"/>
