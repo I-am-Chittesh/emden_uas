@@ -1,7 +1,6 @@
 '''
 optical camera vision and hud
 '''
-
 import math
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -13,7 +12,8 @@ import mujoco
 import worldconfig as cfg
 from percept.radars import TrackEstimate
 from control.controller import TurretState
-from control.ballistics import BallisticSolution, FireControlState
+from control.ballistics import BallisticSolution, EngagementDoctrine, FireControlState
+from sim_world.swarm import FPVTelemetry
 
 
 @dataclass
@@ -46,7 +46,7 @@ def _draw_brackets(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, col: Tup
 
 
 class OpticalTracker:
-    """Stage 2 narrow-FOV optical tracker + MIL-SPEC Fire-Control Console HUD."""
+    """Stage 2 narrow-FOV optical tracker + MIL-SPEC C2 Console, PPI Scope, and Red-Team FPV HUD."""
 
     def __init__(self, model: mujoco.MjModel, width: int = cfg.RENDER_W, height: int = cfg.RENDER_H):
         self.model = model
@@ -194,7 +194,6 @@ class OpticalTracker:
         sim_time: float,
         reload_prog: Optional[float],
     ) -> None:
-        """Draws a crisp 6x6 (36-tube) live salvo matrix in the bottom-right corner."""
         cell = 7
         pad = 2
         grid_w = cfg.POD_COLS * cell + (cfg.POD_COLS - 1) * pad
@@ -219,7 +218,7 @@ class OpticalTracker:
                 if reload_prog is not None:
                     col = (0, 195, 255) if idx < filled_during_reload else (38, 44, 48)
                 elif idx == last_idx and (sim_time - last_t) < 0.14:
-                    col = (40, 80, 255)  # hot muzzle flash highlight
+                    col = (40, 80, 255)
                 elif tubes[r, c]:
                     col = (60, 235, 110)
                 else:
@@ -243,6 +242,8 @@ class OpticalTracker:
         sim_time: float = 0.0,
         splash_text: Optional[str] = None,
         data: Optional[mujoco.MjData] = None,
+        fpv_id: Optional[int] = None,
+        wind_comp_on: Optional[bool] = None,
     ) -> np.ndarray:
         img = frame_bgr.copy()
         cx, cy = int(self.cx), int(self.cy)
@@ -253,8 +254,12 @@ class OpticalTracker:
             ret_col = (0, 190, 255)
         elif is_primary and fsm_state == FireControlState.FIRING:
             ret_col = (50, 70, 255)
+        elif is_primary and fsm_state == FireControlState.AUTH_REQ:
+            ret_col = (0, 200, 255)
         elif is_primary and (fsm_state == FireControlState.LEAD_CONVERGED or opt.locked):
             ret_col = (60, 255, 120)
+        elif is_primary and fsm_state == FireControlState.MANUAL_RWS:
+            ret_col = (80, 240, 255)
         else:
             ret_col = (165, 200, 195)
 
@@ -267,21 +272,20 @@ class OpticalTracker:
             cv2.line(img, (cx - 3, cy + tick), (cx + 3, cy + tick), ret_col, 1)
         cv2.circle(img, (cx, cy), 1, ret_col, -1)
 
-        # Subtle radar cue gate corners
         if opt.gate_visible and opt.gate_uv is not None:
             gu, gv = opt.gate_uv
             _draw_brackets(img, gu - 18, gv - 18, gu + 18, gv + 18, (0, 200, 240), 1)
 
-        # Optical lock corner brackets
         if opt.bbox is not None and opt.det_uv is not None:
             bx, by, bw, bh = opt.bbox
-            bcol = (60, 255, 110) if is_primary else (0, 200, 240)
+            is_fpv_target = (track is not None and fpv_id is not None and track.track_id == fpv_id)
+            bcol = (210, 60, 255) if is_fpv_target else ((60, 255, 110) if is_primary else (0, 200, 240))
             _draw_brackets(img, bx - 6, by - 6, bx + bw + 6, by + bh + 6, bcol, 2)
             if track is not None:
-                cv2.putText(img, f"T{track.track_id}", (bx - 4, max(44, by - 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.40, bcol, 1)
+                lbl = f"FPV-T{track.track_id}" if is_fpv_target else f"T{track.track_id}"
+                cv2.putText(img, lbl, (bx - 4, max(44, by - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, bcol, 1)
 
-        # Ballistic Lead Pipper (cyan diamond + dashed lead vector)
+        # Ballistic Lead Pipper (shown in AUTO, HOTL, and RWS MANUAL as gunner fire-control aid)
         if is_primary and solution is not None and solution.valid and data is not None:
             aim_proj = self.project_point(data, cam_name, solution.aim_pos)
             if aim_proj is not None:
@@ -291,13 +295,13 @@ class OpticalTracker:
                         cv2.line(img, opt.det_uv, (au, av), (255, 225, 40), 1)
                     pts = np.array([[au, av - 8], [au + 8, av], [au, av + 8], [au - 8, av]], dtype=np.int32)
                     cv2.polylines(img, [pts], True, (255, 235, 60), 2)
-                    cv2.putText(img, "LEAD", (au + 10, av + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 235, 60), 1)
+                    lead_tag = "LEAD+W" if solution.wind_comp_active else "LEAD"
+                    cv2.putText(img, lead_tag, (au + 10, av + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 235, 60), 1)
 
-        # 6x6 salvo matrix overlay
         if tubes is not None:
             self._draw_6x6_matrix(img, tubes, last_fired, sim_time, reload_prog)
 
-        # Reload progress bar right in the pod viewport
+        # Reload progress bar
         if reload_prog is not None:
             bw_bar = 180
             bx0 = cx - bw_bar // 2
@@ -315,6 +319,24 @@ class OpticalTracker:
                 1,
             )
 
+        # HOTL Operator Authorization Prompt (flashing amber banner)
+        if is_primary and fsm_state == FireControlState.AUTH_REQ:
+            blink = (int(sim_time * 5.0) % 2) == 0
+            bg_c = (15, 110, 190) if blink else (15, 65, 110)
+            bd_c = (40, 220, 255)
+            cv2.rectangle(img, (cx - 142, 38), (cx + 142, 68), bg_c, -1)
+            cv2.rectangle(img, (cx - 142, 38), (cx + 142, 68), bd_c, 2)
+            tid_s = f"T{track.track_id}" if track is not None else "TGT"
+            cv2.putText(
+                img,
+                f"AUTH REQ ({tid_s}) - PRESS [ENTER]",
+                (cx - 130, 58),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                (255, 255, 255),
+                1,
+            )
+
         # Status badge
         if reload_prog is not None:
             mode_txt, mode_col = "RELOADING", (0, 200, 255)
@@ -327,7 +349,9 @@ class OpticalTracker:
                 FireControlState.RADAR_TRACK: (0, 165, 255),
                 FireControlState.OPTICAL_LOCK: (0, 235, 255),
                 FireControlState.LEAD_CONVERGED: (60, 255, 110),
+                FireControlState.AUTH_REQ: (0, 215, 255),
                 FireControlState.FIRING: (50, 75, 255),
+                FireControlState.MANUAL_RWS: (80, 240, 255),
                 FireControlState.RELOADING: (0, 200, 255),
                 FireControlState.OUT_OF_ENVELOPE: (0, 120, 255),
                 FireControlState.WINCHESTER: (80, 90, 255),
@@ -336,7 +360,6 @@ class OpticalTracker:
         else:
             mode_txt, mode_col = "TRACK", (0, 255, 100)
 
-        # Top & bottom translucent console strips
         overlay = img.copy()
         cv2.rectangle(overlay, (0, 0), (self.w, 30), (10, 14, 18), -1)
         cv2.rectangle(overlay, (0, self.h - 28), (self.w, self.h), (10, 14, 18), -1)
@@ -352,16 +375,21 @@ class OpticalTracker:
             cfg.WING1_ZERO_ELEV_RAD if pod_num == 1 else cfg.WING2_ZERO_ELEV_RAD
         )
         if track is not None and is_primary and solution is not None and solution.valid:
+            w_tag = (
+                f"W:{solution.wind_drift_m:.1f}m"
+                if solution.wind_comp_active
+                else ("W:OFF" if wind_comp_on is False else f"LD:{solution.lead_angle_deg:3.1f}d")
+            )
             footer = (
                 f"T{track.track_id} R:{track.range_m:4.1f}m TOF:{solution.tof_s:.2f}s "
-                f"LD:{solution.lead_angle_deg:4.1f}d ERR:{turret.boresight_err_deg:3.1f}d"
+                f"{w_tag} ERR:{turret.boresight_err_deg:3.1f}d"
             )
         else:
             footer = f"AZ:{math.degrees(turret.yaw_rad):+6.1f}d  EL:{elev_deg:+5.1f}d"
 
-        cv2.putText(img, footer, (8, self.h - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (195, 230, 210), 1)
+        cv2.putText(img, footer, (8, self.h - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (195, 230, 210), 1)
 
-        if is_primary and splash_text:
+        if is_primary and splash_text and fsm_state != FireControlState.AUTH_REQ:
             cv2.rectangle(img, (cx - 115, 38), (cx + 115, 66), (18, 125, 35), -1)
             cv2.rectangle(img, (cx - 115, 38), (cx + 115, 66), (100, 255, 130), 1)
             cv2.putText(img, splash_text, (cx - 104, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 2)
@@ -381,6 +409,10 @@ class OpticalTracker:
         shots_fired: Optional[int] = None,
         weapons_free: Optional[bool] = None,
         projectile_positions: Optional[List[np.ndarray]] = None,
+        wind_vec: Optional[np.ndarray] = None,
+        wind_comp_on: Optional[bool] = None,
+        fpv_id: Optional[int] = None,
+        click_ripples: Optional[List[Tuple[float, float, float]]] = None,
     ) -> np.ndarray:
         panel = np.full((size, size, 3), (10, 16, 14), dtype=np.uint8)
         c = size // 2
@@ -406,6 +438,16 @@ class OpticalTracker:
         sy = int(c - max_r_px * math.sin(sweep_ang))
         cv2.line(panel, (c, c), (sx, sy), (45, 195, 100), 1)
 
+        # Click-to-spawn expanding ripple indicators
+        if click_ripples:
+            for rx, ry, t_click in click_ripples:
+                u = (sim_time - t_click) / 0.65
+                if 0.0 <= u <= 1.0:
+                    px = int(c + rx * scale)
+                    py = int(c - ry * scale)
+                    rad = int(4 + 18 * u)
+                    cv2.circle(panel, (px, py), rad, (80, 220, 255), 1)
+
         # Active pod boresight & FOV cone
         active_az = turret.yaw_rad if turret.active_pod == 1 else (turret.yaw_rad + math.pi)
         half_fov = math.radians(cfg.OPTICAL_FOV_DEG * 0.5)
@@ -418,6 +460,7 @@ class OpticalTracker:
             ey = int(c - max_r_px * math.sin(ang))
             cv2.line(panel, (c, c), (ex, ey), col, thick)
 
+        # Airborne tracers
         if projectile_positions:
             for p in projectile_positions:
                 px = int(c + float(p[0]) * scale)
@@ -425,17 +468,44 @@ class OpticalTracker:
                 if 0 <= px < size and 0 <= py < size:
                     cv2.circle(panel, (px, py), 2, (40, 220, 255), -1)
 
+        # Kalman tracks + velocity vectors
         for tr in tracks:
             px = int(c + float(tr.pos[0]) * scale)
             py = int(c - float(tr.pos[1]) * scale)
             is_pri = (tr.track_id == primary_id)
-            col = (50, 255, 90) if is_pri else (0, 200, 255)
-            cv2.circle(panel, (px, py), 5 if is_pri else 4, col, -1)
+            is_fpv = (fpv_id is not None and tr.track_id == fpv_id)
+
+            if is_fpv:
+                col = (210, 65, 255)
+                pts = np.array([[px, py - 6], [px + 6, py], [px, py + 6], [px - 6, py]], dtype=np.int32)
+                cv2.fillPoly(panel, [pts], col)
+                if is_pri:
+                    cv2.circle(panel, (px, py), 9, (60, 255, 100), 1)
+                tag = "FPV"
+            else:
+                col = (50, 255, 90) if is_pri else (0, 200, 255)
+                cv2.circle(panel, (px, py), 5 if is_pri else 4, col, -1)
+                tag = f"T{tr.track_id}"
 
             vx_end = int(px + float(tr.vel[0]) * 0.9 * scale)
             vy_end = int(py - float(tr.vel[1]) * 0.9 * scale)
             cv2.line(panel, (px, py), (vx_end, vy_end), col, 1)
-            cv2.putText(panel, f"T{tr.track_id}", (px + 6, py - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1)
+            cv2.putText(panel, tag, (px + 7, py - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1)
+
+        # Live Wind Vector Compass (bottom-right inside PPI)
+        if wind_vec is not None:
+            wspd = math.hypot(float(wind_vec[0]), float(wind_vec[1]))
+            wc_x, wc_y = size - 36, size - 44
+            cv2.circle(panel, (wc_x, wc_y), 18, (40, 75, 85), 1)
+            wcol = (80, 240, 255) if (wind_comp_on is not False) else (60, 90, 255)
+            if wspd > 0.3:
+                ang = math.atan2(float(wind_vec[1]), float(wind_vec[0]))
+                L = min(16.0, 5.0 + 0.45 * wspd)
+                p_from = (int(wc_x - 0.5 * L * math.cos(ang)), int(wc_y + 0.5 * L * math.sin(ang)))
+                p_to = (int(wc_x + 0.7 * L * math.cos(ang)), int(wc_y - 0.7 * L * math.sin(ang)))
+                cv2.arrowedLine(panel, p_from, p_to, wcol, 2, tipLength=0.38)
+            cv2.putText(panel, f"{wspd:2.0f}m/s", (wc_x - 18, wc_y + 28),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.33, wcol, 1)
 
         cv2.circle(panel, (c, c), 4, (240, 245, 245), -1)
 
@@ -454,3 +524,153 @@ class OpticalTracker:
                 1,
             )
         return panel
+
+    @staticmethod
+    def draw_c2_header(
+        total_width: int,
+        doctrine: EngagementDoctrine,
+        wind_label: str,
+        wind_comp_on: bool,
+        spawn_type: str,
+        fpv_active: bool,
+        auto_waves: bool,
+    ) -> np.ndarray:
+        """Top MIL-SPEC Command & Control status bar."""
+        bar = np.full((38, total_width, 3), (12, 16, 20), dtype=np.uint8)
+        cv2.line(bar, (0, 37), (total_width, 37), (45, 85, 70), 1)
+
+        doc_colors = {
+            EngagementDoctrine.AUTO: (60, 255, 120),
+            EngagementDoctrine.HOTL: (0, 215, 255),
+            EngagementDoctrine.RWS: (80, 240, 255),
+        }
+        dcol = doc_colors.get(doctrine, (220, 220, 220))
+        cv2.putText(bar, f"DOCTRINE: {doctrine.value}", (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.54, dcol, 2)
+
+        comp_txt = "COMP:ON" if wind_comp_on else "COMP:OFF"
+        comp_col = (70, 245, 160) if wind_comp_on else (60, 85, 255)
+        cv2.putText(bar, f"| WIND: {wind_label}", (285, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (185, 220, 235), 1)
+        cv2.putText(bar, comp_txt, (565, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, comp_col, 2)
+
+        cv2.putText(
+            bar,
+            f"| PPI LMB:{spawn_type}  WAVES:{'ON' if auto_waves else 'PAUSE'}",
+            (665, 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (190, 215, 200),
+            1,
+        )
+
+        fpv_txt = "FPV PILOT: LIVE" if fpv_active else "FPV: [P] LAUNCH"
+        fpv_col = (210, 80, 255) if fpv_active else (140, 155, 160)
+        cv2.putText(bar, fpv_txt, (total_width - 175, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, fpv_col, 2)
+        return bar
+
+    @staticmethod
+    def draw_c2_footer(total_width: int, doctrine: EngagementDoctrine, fpv_active: bool) -> np.ndarray:
+        """Bottom compact keybind legend."""
+        bar = np.full((26, total_width, 3), (10, 13, 16), dtype=np.uint8)
+        cv2.line(bar, (0, 0), (total_width, 0), (35, 65, 55), 1)
+        if fpv_active:
+            txt = (
+                "FPV: [WASD] Fly  [ARROWS] Alt/Yaw  [SHIFT] Boost  [P] Respawn  [O] Exit FPV  |  "
+                "[1/2/3] Doctrine  [ENTER] HOTL Auth  [K] WindComp  [B/[/]] Wind  [C] Clear AI"
+            )
+        elif doctrine == EngagementDoctrine.RWS:
+            txt = (
+                "RWS: [ARROWS] Slew  [SHIFT] Fast  [SPACE] Fire  [TAB] Swap Pod  |  "
+                "[1/2/3] Doctrine  [K] WindComp  [B/[/]] Wind  [P] Fly FPV  [LMB/RMB PPI] Spawn/Lock"
+            )
+        else:
+            txt = (
+                "[1] AUTO  [2] HOTL ([ENTER] Auth)  [3] RWS  |  [P] Red-Team FPV  [K] WindComp  [B/[/]] Wind  "
+                "[LMB PPI] Spawn ([T] Type)  [RMB PPI] Lock  [R] Reload  [G] Waves  [C] Clear"
+            )
+        cv2.putText(bar, txt, (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (165, 195, 185), 1)
+        return bar
+
+    @staticmethod
+    def draw_fpv_hud(
+        frame_bgr: np.ndarray,
+        telem: FPVTelemetry,
+        rwr_level: str,
+        wind_label: str,
+        sim_time: float,
+        out_size: Tuple[int, int] = (520, 390),
+    ) -> np.ndarray:
+        """Red-Team FPV Drone Cockpit HUD with live Radar Warning Receiver (RWR)."""
+        img = cv2.resize(frame_bgr, out_size, interpolation=cv2.INTER_LINEAR)
+        h, w = img.shape[:2]
+        cx, cy = w // 2, h // 2
+
+        # Center FPV boresight chevron
+        col_main = (230, 130, 255) if telem.active else (120, 120, 130)
+        cv2.line(img, (cx - 22, cy), (cx - 8, cy), col_main, 1)
+        cv2.line(img, (cx + 8, cy), (cx + 22, cy), col_main, 1)
+        cv2.line(img, (cx, cy - 16), (cx, cy - 6), col_main, 1)
+        cv2.circle(img, (cx, cy), 2, col_main, -1)
+
+        # RWR warning border + top strip
+        rwr_styles = {
+            "CLEAR": ("RWR: CLEAR", (70, 235, 110), None),
+            "TRACKED": ("RWR: RADAR TRACKED", (0, 220, 255), None),
+            "LOCKED": ("RWR: OPTICAL LOCK!", (0, 145, 255), (0, 145, 255)),
+            "INCOMING": ("!! INCOMING FIRE !!", (45, 55, 255), (45, 55, 255)),
+        }
+        rwr_txt, rwr_col, border_col = rwr_styles.get(rwr_level, rwr_styles["CLEAR"])
+
+        if border_col is not None and (rwr_level != "INCOMING" or int(sim_time * 10.0) % 2 == 0):
+            cv2.rectangle(img, (2, 2), (w - 3, h - 3), border_col, 4)
+
+        overlay = img.copy()
+        cv2.rectangle(overlay, (0, 0), (w, 34), (14, 12, 18), -1)
+        cv2.rectangle(overlay, (0, h - 34), (w, h), (14, 12, 18), -1)
+        cv2.addWeighted(overlay, 0.72, img, 0.28, 0, img)
+
+        cv2.putText(img, "RED-TEAM FPV [T5]", (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (220, 110, 255), 2)
+        cv2.putText(img, rwr_txt, (w - 220, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.52, rwr_col, 2)
+
+        # Flight telemetry tapes
+        boost_tag = " [BOOST]" if telem.boosting else ""
+        cv2.putText(
+            img,
+            f"SPD:{telem.speed_mps:4.1f}m/s{boost_tag}",
+            (10, h - 12),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (80, 240, 255) if telem.boosting else (210, 230, 220),
+            1,
+        )
+        cv2.putText(
+            img,
+            f"ALT:{telem.alt_m:3.1f}m  RNG:{telem.dist_to_turret_m:4.1f}m  HDG:{telem.heading_deg:03.0f}d",
+            (w - 295, h - 12),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (210, 230, 220),
+            1,
+        )
+
+        # Objective / status overlay
+        if telem.neutralized:
+            tint = img.copy()
+            cv2.rectangle(tint, (0, 34), (w, h - 34), (20, 15, 95), -1)
+            cv2.addWeighted(tint, 0.45, img, 0.55, 0, img)
+            cv2.putText(img, "SIGNAL LOST - INTERCEPTED", (cx - 175, cy - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.72, (90, 110, 255), 2)
+            cv2.putText(img, "Press [P] to Respawn FPV  |  [O] Close", (cx - 150, cy + 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 235, 240), 1)
+        elif telem.breached:
+            tint = img.copy()
+            cv2.rectangle(tint, (0, 34), (w, h - 34), (15, 85, 25), -1)
+            cv2.addWeighted(tint, 0.45, img, 0.55, 0, img)
+            cv2.putText(img, "PERIMETER BREACHED!", (cx - 140, cy - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.75, (110, 255, 130), 2)
+            cv2.putText(img, "You beat Emden! Press [P] to Fly Again", (cx - 150, cy + 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 245, 235), 1)
+        else:
+            cv2.putText(img, f"OBJ: BREACH <2.0m | {wind_label}", (10, 52),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 210, 220), 1)
+
+        return img
