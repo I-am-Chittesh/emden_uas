@@ -1,0 +1,63 @@
+<mujoco model="emden_turret">
+  <compiler angle="radian" meshdir="." />
+
+  <asset>
+    <mesh name="base_mesh"      file="base.STL"             scale="1 1 1"/>
+    <mesh name="head_mesh"      file="head - head-2.STL"    scale="1 1 1"/>
+    <mesh name="shaft1_mesh"    file="head - shaftrod-1.STL" scale="1 1 1"/>
+    <mesh name="shaft2_mesh"    file="head - shaftrod-2.STL" scale="1 1 1"/>
+    <mesh name="wing1_mesh"     file="wing1.STL"            scale="1 1 1"/>
+    <mesh name="wing2_mesh"     file="wing2.STL"            scale="1 1 1"/>
+
+    <material name="dark_metal"  rgba="0.18 0.18 0.20 1"/>
+    <material name="light_metal" rgba="0.65 0.68 0.72 1"/>
+    <material name="radome_white" rgba="0.92 0.92 0.92 1"/>
+  </asset>
+
+  <worldbody>
+    <!-- Fixed Base -->
+    <body name="emden_base" pos="0 0 0">
+      <geom type="mesh" mesh="base_mesh" material="dark_metal" mass="15.0"/>
+
+      <!-- Yaw Mast (360 deg continuous around Z) -->
+      <body name="emden_head" pos="0 0 0">
+        <joint name="yaw_joint" type="hinge" pos="0 0 0" axis="0 0 1" damping="1.5"/>
+        <geom type="mesh" mesh="head_mesh"   material="light_metal" mass="8.0"/>
+        <geom type="mesh" mesh="shaft1_mesh" material="dark_metal"  mass="0.5"/>
+        <geom type="mesh" mesh="shaft2_mesh" material="dark_metal"  mass="0.5"/>
+
+        <!-- Pod 1 (Independent Pitch) -->
+        <body name="emden_wing1" pos="0 0 0">
+          <joint name="pitch_wing1" type="hinge"
+                 pos="0.03789 0.26619 0.08217"
+                 axis="0 1 0"
+                 limited="true" range="-0.175 1.309" damping="0.5"/>
+          <geom type="mesh" mesh="wing1_mesh" material="dark_metal" mass="3.0"/>
+          <camera name="cam_wing1"
+                  pos="0.19479 0.14022 -0.10563"
+                  xyaxes="0 1 0 0 0 1"
+                  fovy="25"/>
+        </body>
+
+        <!-- Pod 2 (Independent Pitch) -->
+        <body name="emden_wing2" pos="0 0 0">
+          <joint name="pitch_wing2" type="hinge"
+                 pos="-0.03715 0.05186 0.05769"
+                 axis="0 1 0"
+                 limited="true" range="-0.175 1.309" damping="0.5"/>
+          <geom type="mesh" mesh="wing2_mesh" material="dark_metal" mass="3.0"/>
+          <camera name="cam_wing2"
+                  pos="-0.19479 0.13971 0.10532"
+                  xyaxes="0 -1 0 0 0 1"
+                  fovy="25"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <motor name="yaw_motor"    joint="yaw_joint"   ctrlrange="-50 50"/>
+    <motor name="pitch1_motor" joint="pitch_wing1" ctrlrange="-25 25"/>
+    <motor name="pitch2_motor" joint="pitch_wing2" ctrlrange="-25 25"/>
+  </actuator>
+</mujoco>
