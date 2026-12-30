@@ -1,3 +1,7 @@
+'''
+emden model
+'''
+
 <mujoco model="emden_turret">
   <compiler angle="radian" meshdir="." />
 
