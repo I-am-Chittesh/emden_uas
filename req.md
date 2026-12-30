@@ -23,7 +23,7 @@ python -m pip install --upgrade pip
 ```
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 ```
-## 4. mujuco
+## 4. mujoco
 ```
 pip install mujoco
 ```
