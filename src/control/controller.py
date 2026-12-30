@@ -4,7 +4,7 @@ emden controller
 
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Dict, Optional
 
 import numpy as np
 import mujoco
@@ -13,13 +13,12 @@ import worldconfig as cfg
 
 
 def wrap_angle(angle: float) -> float:
-    """Wrap angle to [-pi, pi]."""
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
 
 
 @dataclass
 class TurretState:
-    active_pod: int          # 1 (+X wing) or 2 (-X wing)
+    active_pod: int
     yaw_rad: float
     p1_rad: float
     p2_rad: float
@@ -30,7 +29,7 @@ class TurretState:
 
 
 class TurretController:
-    """3-DOF turret IK, shortest-arc pod selection, slew-rate limiting, and PD+gravity control."""
+    """High-speed 3-DOF C-UAS turret controller with smart pod handoff & recoil response."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData):
         self.model = model
@@ -51,7 +50,6 @@ class TurretController:
         self.site_m1 = model.site(cfg.MUZZLE_WING1).id
         self.site_m2 = model.site(cfg.MUZZLE_WING2).id
 
-        # Software pitch limits safely inside STL-verified mechanical stops
         m = cfg.LIMIT_MARGIN_RAD
         self.p1_min = float(model.jnt_range[self.j_p1, 0]) + m
         self.p1_max = float(model.jnt_range[self.j_p1, 1]) - m
@@ -69,8 +67,14 @@ class TurretController:
         self._initialized = False
         self.active_pod = 1
 
+    def apply_recoil(self, pod: int) -> None:
+        """Applies crisp physical pitch kick on salvo discharge."""
+        if pod == 1:
+            self.data.qvel[self.v_p1] += cfg.RECOIL_PITCH_KICK_RADS
+        else:
+            self.data.qvel[self.v_p2] += cfg.RECOIL_PITCH_KICK_RADS
+
     def get_muzzle_pose(self, pod: Optional[int] = None) -> tuple[np.ndarray, np.ndarray]:
-        """Returns (world_position, unit_boresight_dir) for the given or active pod."""
         p = self.active_pod if pod is None else pod
         sid = self.site_m1 if p == 1 else self.site_m2
         pos = self.data.site_xpos[sid].copy()
@@ -79,21 +83,26 @@ class TurretController:
         fwd /= max(float(np.linalg.norm(fwd)), 1e-9)
         return pos, fwd
 
-    def _select_pod(self, target_az: float, cur_yaw: float, pod_ammo: Optional[dict] = None) -> int:
-        """Pick Wing 1 or Wing 2 for shortest yaw slew (respecting remaining ammo and 20 deg hysteresis)."""
-        if pod_ammo is not None:
-            a1 = pod_ammo.get(1, 0)
-            a2 = pod_ammo.get(2, 0)
-            if a1 <= 0 and a2 > 0:
+    def _select_pod(
+        self,
+        target_az: float,
+        cur_yaw: float,
+        pod_ready: Optional[Dict[int, bool]] = None,
+    ) -> int:
+        """Select fastest pod, immediately failing over if active pod is empty or reloading."""
+        if pod_ready is not None:
+            r1 = pod_ready.get(1, True)
+            r2 = pod_ready.get(2, True)
+            if (not r1) and r2:
                 self.active_pod = 2
                 return 2
-            if a2 <= 0 and a1 > 0:
+            if (not r2) and r1:
                 self.active_pod = 1
                 return 1
 
         err1 = abs(wrap_angle(target_az - cur_yaw))
         err2 = abs(wrap_angle((target_az - math.pi) - cur_yaw))
-        hyst = math.radians(20.0)
+        hyst = math.radians(18.0)
         if self.active_pod == 1:
             if err2 + hyst < err1:
                 self.active_pod = 2
@@ -103,7 +112,6 @@ class TurretController:
         return self.active_pod
 
     def _solve_pod_pitch(self, target_pos: np.ndarray, pod: int) -> float:
-        """Compute joint pitch angle for pod 1 or pod 2 to point at target_pos."""
         origin = self.data.site_xpos[self.site_m1 if pod == 1 else self.site_m2]
         rel = target_pos - origin
         horiz = math.hypot(float(rel[0]), float(rel[1]))
@@ -122,7 +130,8 @@ class TurretController:
         optical_trim_yaw: float = 0.0,
         optical_trim_pitch: float = 0.0,
         dt: float = cfg.SIM_DT,
-        pod_ammo: Optional[dict] = None,
+        pod_ready: Optional[Dict[int, bool]] = None,
+        pod_reloading: Optional[Dict[int, bool]] = None,
     ) -> TurretState:
         cur_yaw = float(self.data.qpos[self.q_yaw])
         cur_p1 = float(self.data.qpos[self.q_p1])
@@ -134,13 +143,19 @@ class TurretController:
             self._cmd_p2 = cur_p2
             self._initialized = True
 
-        p1_ready = float(np.clip(self.ready_elev_rad - cfg.WING1_ZERO_ELEV_RAD, self.p1_min, self.p1_max))
-        p2_ready = float(np.clip(self.ready_elev_rad - cfg.WING2_ZERO_ELEV_RAD, self.p2_min, self.p2_max))
+        p1_ready_q = float(np.clip(self.ready_elev_rad - cfg.WING1_ZERO_ELEV_RAD, self.p1_min, self.p1_max))
+        p2_ready_q = float(np.clip(self.ready_elev_rad - cfg.WING2_ZERO_ELEV_RAD, self.p2_min, self.p2_max))
+        # Visual reload dip pose (pitches level-low while reloading so you physically see it cycling)
+        p1_reload_q = float(np.clip(math.radians(-12.0) - cfg.WING1_ZERO_ELEV_RAD, self.p1_min, self.p1_max))
+        p2_reload_q = float(np.clip(math.radians(-12.0) - cfg.WING2_ZERO_ELEV_RAD, self.p2_min, self.p2_max))
+
+        r1_busy = bool(pod_reloading and pod_reloading.get(1, False))
+        r2_busy = bool(pod_reloading and pod_reloading.get(2, False))
 
         if primary_pos is None:
-            des_yaw = self._cmd_yaw + 0.45 * dt
-            des_p1 = p1_ready
-            des_p2 = p2_ready
+            des_yaw = self._cmd_yaw + 0.85 * dt
+            des_p1 = p1_reload_q if r1_busy else p1_ready_q
+            des_p2 = p2_reload_q if r2_busy else p2_ready_q
             yaw_err = 0.0
             pitch_err = 0.0
             boresight_err_deg = 180.0
@@ -148,7 +163,7 @@ class TurretController:
         else:
             rel_xy = primary_pos[:2]
             target_az = math.atan2(float(rel_xy[1]), float(rel_xy[0]))
-            pod = self._select_pod(target_az, cur_yaw, pod_ammo=pod_ammo)
+            pod = self._select_pod(target_az, cur_yaw, pod_ready=pod_ready)
 
             base_yaw = target_az if pod == 1 else (target_az - math.pi)
             trim_yaw = float(np.clip(optical_trim_yaw, -0.04, 0.04))
@@ -158,31 +173,32 @@ class TurretController:
             des_yaw = cur_yaw + yaw_delta
 
             if pod == 1:
-                des_p1 = float(np.clip(
-                    self._solve_pod_pitch(primary_pos, 1) + trim_pitch,
-                    self.p1_min, self.p1_max,
-                ))
-                des_p2 = p2_ready
-                if secondary_pos is not None:
+                des_p1 = (
+                    p1_reload_q
+                    if r1_busy
+                    else float(np.clip(self._solve_pod_pitch(primary_pos, 1) + trim_pitch, self.p1_min, self.p1_max))
+                )
+                des_p2 = p2_reload_q if r2_busy else p2_ready_q
+                if (not r2_busy) and secondary_pos is not None:
                     az2 = math.atan2(float(secondary_pos[1]), float(secondary_pos[0]))
-                    if abs(wrap_angle(az2 - (cur_yaw + math.pi))) < math.radians(22.0):
+                    if abs(wrap_angle(az2 - (cur_yaw + math.pi))) < math.radians(24.0):
                         des_p2 = self._solve_pod_pitch(secondary_pos, 2)
                 pitch_err = des_p1 - cur_p1
             else:
-                des_p2 = float(np.clip(
-                    self._solve_pod_pitch(primary_pos, 2) + trim_pitch,
-                    self.p2_min, self.p2_max,
-                ))
-                des_p1 = p1_ready
-                if secondary_pos is not None:
+                des_p2 = (
+                    p2_reload_q
+                    if r2_busy
+                    else float(np.clip(self._solve_pod_pitch(primary_pos, 2) + trim_pitch, self.p2_min, self.p2_max))
+                )
+                des_p1 = p1_reload_q if r1_busy else p1_ready_q
+                if (not r1_busy) and secondary_pos is not None:
                     az2 = math.atan2(float(secondary_pos[1]), float(secondary_pos[0]))
-                    if abs(wrap_angle(az2 - cur_yaw)) < math.radians(22.0):
+                    if abs(wrap_angle(az2 - cur_yaw)) < math.radians(24.0):
                         des_p1 = self._solve_pod_pitch(secondary_pos, 1)
                 pitch_err = des_p2 - cur_p2
 
             yaw_err = yaw_delta
 
-            # Exact 3D angular error between physical barrel boresight and commanded aim point
             m_pos, m_fwd = self.get_muzzle_pose(pod)
             aim_vec = primary_pos - m_pos
             aim_norm = float(np.linalg.norm(aim_vec))
@@ -194,14 +210,12 @@ class TurretController:
 
             on_target = boresight_err_deg <= cfg.FIRE_AIM_TOL_DEG
 
-        # Slew-rate limiter prevents torque spikes during large target handoffs
         max_dy = cfg.MAX_YAW_RATE * dt
         max_dp = cfg.MAX_PITCH_RATE * dt
         self._cmd_yaw += float(np.clip(des_yaw - self._cmd_yaw, -max_dy, max_dy))
         self._cmd_p1 += float(np.clip(des_p1 - self._cmd_p1, -max_dp, max_dp))
         self._cmd_p2 += float(np.clip(des_p2 - self._cmd_p2, -max_dp, max_dp))
 
-        # PD + exact MuJoCo gravity & Coriolis compensation
         u_yaw = (
             cfg.KP_YAW * (self._cmd_yaw - cur_yaw)
             - cfg.KD_YAW * float(self.data.qvel[self.v_yaw])
@@ -218,9 +232,9 @@ class TurretController:
             + float(self.data.qfrc_bias[self.v_p2])
         )
 
-        self.data.ctrl[self.a_yaw] = float(np.clip(u_yaw, -50.0, 50.0))
-        self.data.ctrl[self.a_p1] = float(np.clip(u_p1, -30.0, 30.0))
-        self.data.ctrl[self.a_p2] = float(np.clip(u_p2, -30.0, 30.0))
+        self.data.ctrl[self.a_yaw] = float(np.clip(u_yaw, -cfg.YAW_TORQUE_LIMIT, cfg.YAW_TORQUE_LIMIT))
+        self.data.ctrl[self.a_p1] = float(np.clip(u_p1, -cfg.PITCH_TORQUE_LIMIT, cfg.PITCH_TORQUE_LIMIT))
+        self.data.ctrl[self.a_p2] = float(np.clip(u_p2, -cfg.PITCH_TORQUE_LIMIT, cfg.PITCH_TORQUE_LIMIT))
 
         return TurretState(
             active_pod=self.active_pod,

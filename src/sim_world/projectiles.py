@@ -4,7 +4,7 @@ projectiles control file
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import mujoco
@@ -28,6 +28,15 @@ class ProjectileSlot:
 
 
 @dataclass
+class FireEvent:
+    sim_time: float
+    pod: int
+    tube_idx: int
+    tube_pos: np.ndarray
+    launch_dir: np.ndarray
+
+
+@dataclass
 class HitEvent:
     sim_time: float
     drone_id: int
@@ -38,7 +47,6 @@ class HitEvent:
 
 
 def _point_to_segment_dist_sq(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
-    """Minimum squared Euclidean distance from point p to segment [a, b]."""
     ab = b - a
     ab_len_sq = float(np.dot(ab, ab))
     if ab_len_sq < 1e-12:
@@ -50,8 +58,24 @@ def _point_to_segment_dist_sq(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> fl
     return float(np.dot(diff, diff))
 
 
+def _quat_from_z(z_dir: np.ndarray) -> np.ndarray:
+    """Quaternion aligning local +Z (capsule axis) with world launch vector z_dir."""
+    z = z_dir / max(float(np.linalg.norm(z_dir)), 1e-9)
+    up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    dot = float(np.clip(np.dot(up, z), -1.0, 1.0))
+    if dot > 0.999999:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    if dot < -0.999999:
+        return np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+    axis = np.cross(up, z)
+    axis /= max(float(np.linalg.norm(axis)), 1e-9)
+    ang = math.acos(dot)
+    s = math.sin(0.5 * ang)
+    return np.array([math.cos(0.5 * ang), axis[0] * s, axis[1] * s, axis[2] * s], dtype=np.float64)
+
+
 class ProjectileManager:
-    """Pooled MuJoCo kinetic interceptors with continuous swept hit detection."""
+    """6x6 (36-tube) dual-pod kinetic launcher with auto-reload & continuous swept hit detection."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, seed: int = 101):
         self.model = model
@@ -81,13 +105,25 @@ class ProjectileManager:
                 )
             )
 
-        self.ammo: Dict[int, int] = {1: cfg.POD_MAG_CAPACITY, 2: cfg.POD_MAG_CAPACITY}
+        self.tubes: Dict[int, np.ndarray] = {}
+        self.ammo: Dict[int, int] = {}
+        self.next_tube: Dict[int, int] = {}
+        self.last_fired_tube: Dict[int, Tuple[int, float]] = {1: (-1, -1e9), 2: (-1, -1e9)}
+        self.reloading: Dict[int, bool] = {1: False, 2: False}
+        self.reload_start: Dict[int, float] = {1: 0.0, 2: 0.0}
+        self.reload_end: Dict[int, float] = {1: 0.0, 2: 0.0}
         self.last_fire_time: Dict[int, float] = {1: -1e9, 2: -1e9}
         self.min_fire_interval = 1.0 / cfg.FIRE_RATE_HZ
 
         self.total_fired = 0
         self.total_hits = 0
         self.reset()
+
+    def _fill_pod(self, pod: int) -> None:
+        self.tubes[pod] = np.ones((cfg.POD_ROWS, cfg.POD_COLS), dtype=bool)
+        self.ammo[pod] = cfg.POD_MAG_CAPACITY
+        self.next_tube[pod] = 0
+        self.reloading[pod] = False
 
     def _park_slot(self, slot: ProjectileSlot) -> None:
         slot.active = False
@@ -103,27 +139,74 @@ class ProjectileManager:
         for slot in self.slots:
             self._park_slot(slot)
         if reload_ammo:
-            self.ammo = {1: cfg.POD_MAG_CAPACITY, 2: cfg.POD_MAG_CAPACITY}
+            self._fill_pod(1)
+            self._fill_pod(2)
         self.last_fire_time = {1: -1e9, 2: -1e9}
+        self.last_fired_tube = {1: (-1, -1e9), 2: (-1, -1e9)}
         mujoco.mj_forward(self.model, self.data)
 
-    def reload_magazines(self) -> None:
-        self.ammo = {1: cfg.POD_MAG_CAPACITY, 2: cfg.POD_MAG_CAPACITY}
+    def start_reload(self, pod: int, sim_time: float) -> bool:
+        """Starts a timed reload cycle on a pod if it is not full and not already reloading."""
+        if self.reloading[pod] or self.ammo[pod] >= cfg.POD_MAG_CAPACITY:
+            return False
+        self.reloading[pod] = True
+        self.reload_start[pod] = sim_time
+        self.reload_end[pod] = sim_time + cfg.RELOAD_TIME_S
+        return True
 
-    def get_muzzle_pose(self, pod: int) -> tuple[np.ndarray, np.ndarray]:
-        """Returns (world_position, unit_boresight_direction) of Wing 1 or Wing 2 muzzle site."""
+    def start_reload_all(self, sim_time: float) -> List[int]:
+        started = []
+        for pod in (1, 2):
+            if self.start_reload(pod, sim_time):
+                started.append(pod)
+        return started
+
+    def instant_reload_all(self) -> None:
+        self._fill_pod(1)
+        self._fill_pod(2)
+
+    def update_reloads(self, sim_time: float) -> List[int]:
+        """Advances active pod reloads and returns pod IDs that just completed reloading."""
+        completed: List[int] = []
+        for pod in (1, 2):
+            if self.reloading[pod] and sim_time >= self.reload_end[pod]:
+                self._fill_pod(pod)
+                completed.append(pod)
+        return completed
+
+    def get_reload_progress(self, pod: int, sim_time: float) -> Optional[float]:
+        if not self.reloading[pod]:
+            return None
+        dur = max(self.reload_end[pod] - self.reload_start[pod], 1e-6)
+        return float(np.clip((sim_time - self.reload_start[pod]) / dur, 0.0, 1.0))
+
+    def get_pod_ready_map(self) -> Dict[int, bool]:
+        return {
+            1: (not self.reloading[1]) and (self.ammo[1] > 0),
+            2: (not self.reloading[2]) and (self.ammo[2] > 0),
+        }
+
+    def get_tube_pose(self, pod: int, tube_idx: int) -> Tuple[np.ndarray, np.ndarray]:
+        """World position & unit boresight vector of specific (row, col) tube in the 6x6 array."""
         sid = self.site_m1 if pod == 1 else self.site_m2
-        pos = self.data.site_xpos[sid].copy()
-        # In emden.xml, muzzle sites have zaxis pointing forward out of the barrels
+        center = self.data.site_xpos[sid].copy()
         R = self.data.site_xmat[sid].reshape(3, 3)
+
+        row = tube_idx // cfg.POD_COLS
+        col = tube_idx % cfg.POD_COLS
+        u_off = (col - 0.5 * (cfg.POD_COLS - 1)) * cfg.TUBE_PITCH_M
+        v_off = (row - 0.5 * (cfg.POD_ROWS - 1)) * cfg.TUBE_PITCH_M
+
+        tube_pos = center + u_off * R[:, 0] + v_off * R[:, 1]
         fwd = R[:, 2].copy()
         fwd /= max(float(np.linalg.norm(fwd)), 1e-9)
-        return pos, fwd
+        return tube_pos, fwd
 
     def can_fire(self, pod: int, sim_time: float) -> bool:
         return (
-            self.ammo.get(pod, 0) > 0
-            and (sim_time - self.last_fire_time.get(pod, -1e9)) >= self.min_fire_interval
+            (not self.reloading[pod])
+            and self.ammo[pod] > 0
+            and (sim_time - self.last_fire_time[pod]) >= self.min_fire_interval
         )
 
     def fire(
@@ -131,19 +214,19 @@ class ProjectileManager:
         pod: int,
         sim_time: float,
         target_id: Optional[int] = None,
-    ) -> bool:
-        """Launches one kinetic tracer along the pod's true physical barrel boresight."""
+    ) -> Optional[FireEvent]:
+        """Launches one velocity-aligned kinetic tracer from the next tube in the 6x6 matrix."""
         if not self.can_fire(pod, sim_time) or not self.slots:
-            return False
+            return None
 
-        # Pick first inactive slot, or recycle oldest in-flight slot
         slot = next((s for s in self.slots if not s.active), None)
         if slot is None:
             slot = min(self.slots, key=lambda s: s.launch_time)
 
-        muzzle_pos, boresight = self.get_muzzle_pose(pod)
+        tube_idx = self.next_tube[pod] % cfg.POD_MAG_CAPACITY
+        row, col = tube_idx // cfg.POD_COLS, tube_idx % cfg.POD_COLS
+        tube_pos, boresight = self.get_tube_pose(pod, tube_idx)
 
-        # Tiny realistic mechanical barrel dispersion
         if cfg.PROJ_SPREAD_RAD > 0.0:
             jitter = self.rng.normal(0.0, cfg.PROJ_SPREAD_RAD, size=3)
             launch_dir = boresight + jitter
@@ -151,12 +234,12 @@ class ProjectileManager:
         else:
             launch_dir = boresight
 
-        spawn_pos = muzzle_pos + 0.08 * launch_dir
+        spawn_pos = tube_pos + 0.14 * launch_dir
         launch_vel = launch_dir * cfg.MUZZLE_SPEED_MPS
 
         qa, va = slot.qpos_adr, slot.qvel_adr
         self.data.qpos[qa : qa + 3] = spawn_pos
-        self.data.qpos[qa + 3 : qa + 7] = [1.0, 0.0, 0.0, 0.0]
+        self.data.qpos[qa + 3 : qa + 7] = _quat_from_z(launch_dir)
         self.data.qvel[va : va + 3] = launch_vel
         self.data.qvel[va + 3 : va + 6] = 0.0
 
@@ -167,10 +250,24 @@ class ProjectileManager:
         slot.launch_pos = spawn_pos.copy()
         slot.prev_pos = spawn_pos.copy()
 
+        self.tubes[pod][row, col] = False
         self.ammo[pod] -= 1
+        self.next_tube[pod] = (tube_idx + 1) % cfg.POD_MAG_CAPACITY
+        self.last_fired_tube[pod] = (tube_idx, sim_time)
         self.last_fire_time[pod] = sim_time
         self.total_fired += 1
-        return True
+
+        # Automatically trigger reload sequence as soon as the 36th tube empties
+        if self.ammo[pod] <= 0:
+            self.start_reload(pod, sim_time)
+
+        return FireEvent(
+            sim_time=sim_time,
+            pod=pod,
+            tube_idx=tube_idx,
+            tube_pos=tube_pos,
+            launch_dir=launch_dir,
+        )
 
     def step_and_check_hits(self, sim_time: float, swarm) -> List[HitEvent]:
         """Runs continuous swept segment-to-sphere hit detection against all active drones."""
@@ -186,7 +283,6 @@ class ProjectileManager:
             curr_pos = self.data.qpos[qa : qa + 3].copy()
             age = sim_time - slot.launch_time
 
-            # Check swept path against every active drone
             struck_id = None
             for did, dpos in active_drones.items():
                 center = dpos + np.array([0.0, 0.0, cfg.DRONE_CENTER_Z_OFFSET], dtype=np.float64)
@@ -196,8 +292,7 @@ class ProjectileManager:
 
             if struck_id is not None:
                 proj_vel = self.data.qvel[va : va + 3].copy()
-                # Realistic kinetic knockback impulse (exaggerated slightly for visible tumble)
-                impulse = slot.mass * proj_vel * 2.4
+                impulse = slot.mass * proj_vel * 2.8
                 swarm.neutralize(struck_id, impulse=impulse)
                 del active_drones[struck_id]
 
@@ -216,11 +311,10 @@ class ProjectileManager:
                 self._park_slot(slot)
                 continue
 
-            # Despawn expired, out-of-bounds, or ground-struck tracers
             if (
                 age > cfg.PROJ_LIFETIME_S
-                or (age > 0.04 and curr_pos[2] <= 0.065)
-                or float(np.linalg.norm(curr_pos[:2])) > 55.0
+                or (age > 0.03 and curr_pos[2] <= 0.065)
+                or float(np.linalg.norm(curr_pos[:2])) > 45.0
             ):
                 self._park_slot(slot)
                 continue
@@ -228,6 +322,3 @@ class ProjectileManager:
             slot.prev_pos = curr_pos
 
         return hits
-
-    def active_count(self) -> int:
-        return sum(1 for s in self.slots if s.active)
