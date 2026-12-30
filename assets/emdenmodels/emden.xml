@@ -1,8 +1,4 @@
-'''
-emden model for mujoco
-'''
-
-<<mujoco model="emden_turret">
+<mujoco model="emden_turret">
   <asset>
     <mesh name="base_mesh"   file="emdenmodels/base.STL"               scale="1 1 1"/>
     <mesh name="head_mesh"   file="emdenmodels/head - head-2.STL"      scale="1 1 1"/>
@@ -17,25 +13,21 @@ emden model for mujoco
   </asset>
 
   <worldbody>
-    <!-- Fixed Base -->
     <body name="emden_base" pos="0 0 0">
       <geom name="base_geom" type="mesh" mesh="base_mesh" material="dark_metal" mass="15.0"/>
 
-      <!-- Yaw Mast (360 deg continuous around Z) -->
       <body name="emden_head" pos="0 0 0">
         <joint name="yaw_joint" type="hinge" pos="0 0 0" axis="0 0 1" damping="0.35"/>
         <geom name="head_geom"   type="mesh" mesh="head_mesh"   material="light_metal" mass="6.0"/>
         <geom name="shaft1_geom" type="mesh" mesh="shaft1_mesh" material="dark_metal"  mass="0.4"/>
         <geom name="shaft2_geom" type="mesh" mesh="shaft2_mesh" material="dark_metal"  mass="0.4"/>
 
-        <!-- Invisible physical safety collider for the radome -->
         <geom name="radome_collider" type="cylinder"
               pos="0.00000 -0.00001 0.41000"
               size="0.07300 0.07400"
               mass="0" contype="0" conaffinity="0"
               rgba="1 0 0 0"/>
 
-        <!-- Pod 1 (+X side, 6x6 array, +23 deg resting cant) -->
         <body name="emden_wing1" pos="0 0 0">
           <joint name="pitch_wing1" type="hinge"
                  pos="0.07000 0.00010 0.27111"
@@ -54,7 +46,6 @@ emden model for mujoco
                   fovy="35"/>
         </body>
 
-        <!-- Pod 2 (-X side, 6x6 array, +22 deg resting cant) -->
         <body name="emden_wing2" pos="0 0 0">
           <joint name="pitch_wing2" type="hinge"
                  pos="-0.07004 -0.00039 0.27116"
