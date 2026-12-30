@@ -3,7 +3,7 @@ emden model
 '''
 
 <mujoco model="emden_turret">
-  <compiler angle="radian" meshdir="." />
+  <compiler angle="radian" meshdir="emdenmodels" />
 
   <asset>
     <mesh name="base_mesh"      file="base.STL"             scale="1 1 1"/>
