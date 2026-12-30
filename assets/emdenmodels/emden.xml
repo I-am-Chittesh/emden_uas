@@ -31,17 +31,17 @@ emden model for mujoco
         <geom type="mesh" mesh="shaft1_mesh" material="dark_metal"  mass="0.5"/>
         <geom type="mesh" mesh="shaft2_mesh" material="dark_metal"  mass="0.5"/>
 
-        <!-- Pod 1 (Independent Pitch) -->
+<!-- Pod 1 (Independent Pitch) -->
         <body name="emden_wing1" pos="0 0 0">
           <joint name="pitch_wing1" type="hinge"
                  pos="0.03789 -0.08217 0.26619"
                  axis="1 0 0"
-                 limited="true" range="-0.175 1.309" damping="2.0"/>
+                 limited="true" range="-0.5 1.309" damping="5.0"/>
           <geom type="mesh" mesh="wing1_mesh" material="dark_metal" mass="3.0"/>
           <camera name="cam_wing1"
-                  pos="0.19479 0.10563 0.14022"
-                  xyaxes="1 0 0 0 0 1"
-                  fovy="25"/>
+                  pos="0.24 -0.105 0.34"
+                  xyaxes="0 1 0 0 0 1"
+                  fovy="35"/>
         </body>
 
         <!-- Pod 2 (Independent Pitch) -->
@@ -49,12 +49,12 @@ emden model for mujoco
           <joint name="pitch_wing2" type="hinge"
                  pos="-0.03715 -0.05769 0.26619"
                  axis="1 0 0"
-                 limited="true" range="-0.175 1.309" damping="2.0"/>
+                 limited="true" range="-0.5 1.309" damping="5.0"/>
           <geom type="mesh" mesh="wing2_mesh" material="dark_metal" mass="3.0"/>
           <camera name="cam_wing2"
-                  pos="-0.19479 -0.10532 0.13971"
-                  xyaxes="-1 0 0 0 0 1"
-                  fovy="25"/>
+                  pos="-0.24 -0.105 0.34"
+                  xyaxes="0 -1 0 0 0 1"
+                  fovy="35"/>
         </body>
 
       </body> <!-- end emden_head -->
