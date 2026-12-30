@@ -3,6 +3,7 @@ setup for the world file in sim
 '''
 
 from pathlib import Path
+import math
 import numpy as np
 
 # Project root & model paths
@@ -30,13 +31,13 @@ CAM_WING2 = "cam_wing2"
 MUZZLE_WING1 = "muzzle_wing1"
 MUZZLE_WING2 = "muzzle_wing2"
 
-# Turret geometry & CAD resting pitch offsets (locked in Step 2.2)
+# Turret geometry & exact CAD resting pitch offsets (verified from wing STLs)
 RADOME_POS = np.array([0.0, 0.0, 0.41], dtype=np.float64)
 PIN1_POS = np.array([0.07000, 0.00010, 0.27111], dtype=np.float64)
 PIN2_POS = np.array([-0.07004, -0.00039, 0.27116], dtype=np.float64)
 
-WING1_ZERO_ELEV_RAD = 0.0
-WING2_ZERO_ELEV_RAD = 0.0
+WING1_ZERO_ELEV_RAD = math.radians(23.0)
+WING2_ZERO_ELEV_RAD = math.radians(22.0)
 
 # GNC closed-loop gains & safety limits
 KP_YAW = 65.0
@@ -51,8 +52,9 @@ LIMIT_MARGIN_RAD = 0.03  # software buffer inside mechanical stops
 # Drone swarm pool
 MAX_DRONES = 6
 DRONE_BODY_PREFIX = "drone_"
-DRONE_STANDBY_Z = -10.0  # parked out of view when inactive
-ARENA_RADIUS_M = 35.0
+DRONE_STANDBY_XY = (80.0, 80.0)
+DRONE_STANDBY_Z = 0.08
+ARENA_RADIUS_M = 30.0
 
 # Stage 1 Perception: 360 deg search radar + 3D Kalman Filter
 RADAR_MAX_RANGE_M = 40.0
