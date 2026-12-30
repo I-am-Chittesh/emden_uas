@@ -4,7 +4,7 @@ optical camera vision and hud
 
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -13,6 +13,7 @@ import mujoco
 import worldconfig as cfg
 from percept.radars import TrackEstimate
 from control.controller import TurretState
+from control.ballistics import BallisticSolution, FireControlState
 
 
 @dataclass
@@ -24,13 +25,15 @@ class OpticalResult:
     det_uv: Optional[Tuple[int, int]]
     bbox: Optional[Tuple[int, int, int, int]]  # x, y, w, h
     err_px: Tuple[float, float]                # (du, dv) from crosshair center
-    d_yaw_rad: float
+    d_yaw_rad: float                           # angle from crosshair center to drone
     d_pitch_rad: float
+    cue_d_yaw_rad: float                       # optical correction relative to noisy radar cue
+    cue_d_pitch_rad: float
     area_px: float
 
 
 class OpticalTracker:
-    """Stage 2 narrow-FOV optical tracker + tactical HUD and 2D radar PPI scope."""
+    """Stage 2 narrow-FOV optical tracker + tactical fire-control HUD and 2D radar PPI scope."""
 
     def __init__(self, model: mujoco.MjModel, width: int = cfg.RENDER_W, height: int = cfg.RENDER_H):
         self.model = model
@@ -54,7 +57,7 @@ class OpticalTracker:
         cam_name: str,
         world_pos: np.ndarray,
     ) -> Optional[Tuple[float, float, float]]:
-        """Project a 3D world point (e.g. radar Kalman cue) into camera pixel coordinates."""
+        """Project a 3D world point into camera pixel coordinates."""
         cid = self.cam_ids[cam_name]
         cam_pos = data.cam_xpos[cid]
         cam_R = data.cam_xmat[cid].reshape(3, 3)
@@ -76,22 +79,27 @@ class OpticalTracker:
         frame_bgr: np.ndarray,
         radar_track: Optional[TrackEstimate],
     ) -> OpticalResult:
-        """Detect target pixels inside the radar-cued optical gate and compute boresight error."""
+        """Detect target pixels inside the radar-cued optical gate and compute angular errors."""
         if radar_track is None:
-            return OpticalResult(cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0)
+            return OpticalResult(
+                cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0
+            )
 
         proj = self.project_point(data, cam_name, radar_track.pos)
         if proj is None:
-            return OpticalResult(cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0)
+            return OpticalResult(
+                cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0
+            )
 
         u_gate, v_gate, _ = proj
         if not (-20.0 <= u_gate <= self.w + 20.0 and -20.0 <= v_gate <= self.h + 20.0):
-            return OpticalResult(cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0)
+            return OpticalResult(
+                cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0
+            )
 
         gu = int(np.clip(round(u_gate), 0, self.w - 1))
         gv = int(np.clip(round(v_gate), 0, self.h - 1))
 
-        # Open a radar-cued tracking gate around the Kalman prediction
         gate_r = 68
         x0 = max(0, gu - gate_r)
         y0 = max(0, gv - gate_r)
@@ -100,9 +108,10 @@ class OpticalTracker:
 
         roi = frame_bgr[y0:y1, x0:x1]
         if roi.size == 0:
-            return OpticalResult(cam_name, False, True, (gu, gv), None, None, (0.0, 0.0), 0.0, 0.0, 0.0)
+            return OpticalResult(
+                cam_name, False, True, (gu, gv), None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0
+            )
 
-        # Local high-pass contrast isolates the drone cleanly against sky or horizon
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
         bg = cv2.GaussianBlur(gray, (25, 25), 0)
         diff = cv2.absdiff(gray, bg)
@@ -120,7 +129,6 @@ class OpticalTracker:
             if area < 10.0 or area > 7500.0:
                 continue
             bx, by, bw, bh = cv2.boundingRect(cnt)
-            # Reject full-width horizon edges
             if bw > int(0.8 * roi_w) and bh < 14:
                 continue
 
@@ -130,7 +138,6 @@ class OpticalTracker:
             if dist_gate > gate_r * 0.95:
                 continue
 
-            # Prefer high-contrast compact blobs close to the radar cue
             peak_contrast = float(diff[by : by + bh, bx : bx + bw].mean())
             score = peak_contrast * 2.0 + math.sqrt(area) - 1.2 * dist_gate
             if score > best_score:
@@ -138,16 +145,22 @@ class OpticalTracker:
                 best = (cx_det, cy_det, (x0 + bx, y0 + by, bw, bh), area)
 
         if best is None:
-            return OpticalResult(cam_name, False, True, (gu, gv), None, None, (0.0, 0.0), 0.0, 0.0, 0.0)
+            return OpticalResult(
+                cam_name, False, True, (gu, gv), None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0
+            )
 
         cx_det, cy_det, bbox, area = best
         err_u = cx_det - self.cx
         err_v = cy_det - self.cy
         f = self.focal_px[cam_name]
 
-        # Right of center (err_u > 0) -> negative yaw; above center (err_v < 0) -> positive pitch
         d_yaw = -math.atan2(err_u, f)
         d_pitch = -math.atan2(err_v, f)
+
+        # Residual between visual target centroid and radar Kalman cue (valid even during ballistic lead)
+        cue_d_yaw = -math.atan2(cx_det - u_gate, f)
+        cue_d_pitch = -math.atan2(cy_det - v_gate, f)
+
         locked = math.hypot(err_u, err_v) <= cfg.OPTICAL_LOCK_PX_THRESH
 
         return OpticalResult(
@@ -160,6 +173,8 @@ class OpticalTracker:
             err_px=(err_u, err_v),
             d_yaw_rad=d_yaw,
             d_pitch_rad=d_pitch,
+            cue_d_yaw_rad=cue_d_yaw,
+            cue_d_pitch_rad=cue_d_pitch,
             area_px=area,
         )
 
@@ -171,34 +186,69 @@ class OpticalTracker:
         opt: OpticalResult,
         track: Optional[TrackEstimate],
         turret: TurretState,
+        fsm_state: Optional[FireControlState] = None,
+        solution: Optional[BallisticSolution] = None,
+        ammo: Optional[int] = None,
+        splash_text: Optional[str] = None,
+        data: Optional[mujoco.MjData] = None,
     ) -> np.ndarray:
         img = frame_bgr.copy()
         cx, cy = int(self.cx), int(self.cy)
+        cam_name = cfg.CAM_WING1 if pod_num == 1 else cfg.CAM_WING2
 
-        # Center boresight reticle
-        ret_color = (0, 255, 100) if (is_primary and opt.locked) else (180, 210, 220)
-        cv2.line(img, (cx - 18, cy), (cx - 6, cy), ret_color, 1)
-        cv2.line(img, (cx + 6, cy), (cx + 18, cy), ret_color, 1)
-        cv2.line(img, (cx, cy - 18), (cx, cy - 6), ret_color, 1)
-        cv2.line(img, (cx, cy + 6), (cx, cy + 18), ret_color, 1)
-        cv2.circle(img, (cx, cy), int(cfg.OPTICAL_LOCK_PX_THRESH), (70, 90, 90), 1)
+        # Center boresight reticle (turns red during FIRING, green when converged/locked)
+        if is_primary and fsm_state == FireControlState.FIRING:
+            ret_color = (40, 60, 255)
+        elif is_primary and (fsm_state == FireControlState.LEAD_CONVERGED or opt.locked):
+            ret_color = (0, 255, 100)
+        else:
+            ret_color = (180, 210, 220)
+
+        cv2.line(img, (cx - 20, cy), (cx - 6, cy), ret_color, 1)
+        cv2.line(img, (cx + 6, cy), (cx + 20, cy), ret_color, 1)
+        cv2.line(img, (cx, cy - 20), (cx, cy - 6), ret_color, 1)
+        cv2.line(img, (cx, cy + 6), (cx, cy + 20), ret_color, 1)
+        cv2.circle(img, (cx, cy), 14, ret_color, 1)
 
         # Radar cue gate marker (yellow)
         if opt.gate_visible and opt.gate_uv is not None:
             gu, gv = opt.gate_uv
-            cv2.rectangle(img, (gu - 22, gv - 22), (gu + 22, gv + 22), (0, 220, 255), 1)
+            cv2.rectangle(img, (gu - 20, gv - 20), (gu + 20, gv + 20), (0, 220, 255), 1)
 
         # Optical detection bounding box
         if opt.bbox is not None and opt.det_uv is not None:
             bx, by, bw, bh = opt.bbox
-            box_color = (0, 255, 0) if opt.locked else (0, 200, 255)
+            box_color = (0, 255, 0) if is_primary else (0, 200, 255)
             pad = 4
             cv2.rectangle(img, (bx - pad, by - pad), (bx + bw + pad, by + bh + pad), box_color, 2)
-            cv2.line(img, (cx, cy), opt.det_uv, box_color, 1)
+
+        # Ballistic Lead Intercept Pipper (cyan diamond + lead vector from target)
+        if is_primary and solution is not None and solution.valid and data is not None:
+            aim_proj = self.project_point(data, cam_name, solution.aim_pos)
+            if aim_proj is not None:
+                au, av = int(round(aim_proj[0])), int(round(aim_proj[1]))
+                if 0 <= au < self.w and 0 <= av < self.h:
+                    if opt.det_uv is not None:
+                        cv2.line(img, opt.det_uv, (au, av), (255, 220, 0), 1)
+                    pts = np.array([[au, av - 9], [au + 9, av], [au, av + 9], [au - 9, av]], dtype=np.int32)
+                    cv2.polylines(img, [pts], True, (255, 230, 0), 2)
+                    cv2.putText(img, "LEAD", (au + 11, av + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 0), 1)
 
         # Mode status banner
         if not is_primary:
             mode_txt, mode_col = "STANDBY", (180, 180, 180)
+        elif fsm_state is not None:
+            mode_txt = fsm_state.value
+            color_map = {
+                FireControlState.SEARCH: (0, 200, 255),
+                FireControlState.RADAR_TRACK: (0, 165, 255),
+                FireControlState.OPTICAL_LOCK: (0, 230, 255),
+                FireControlState.LEAD_CONVERGED: (0, 255, 100),
+                FireControlState.FIRING: (50, 70, 255),
+                FireControlState.OUT_OF_ENVELOPE: (0, 120, 255),
+                FireControlState.WINCHESTER: (100, 100, 255),
+            }
+            mode_col = color_map.get(fsm_state, (220, 220, 220))
         elif track is None:
             mode_txt, mode_col = "SEARCH", (0, 200, 255)
         elif opt.locked:
@@ -208,29 +258,41 @@ class OpticalTracker:
         else:
             mode_txt, mode_col = "RADAR TRACK", (0, 165, 255)
 
-        # Top translucent bar
+        # Translucent top & bottom HUD bars
         overlay = img.copy()
         cv2.rectangle(overlay, (0, 0), (self.w, 34), (15, 18, 22), -1)
         cv2.rectangle(overlay, (0, self.h - 32), (self.w, self.h), (15, 18, 22), -1)
         cv2.addWeighted(overlay, 0.65, img, 0.35, 0, img)
 
-        pod_label = f"WING {pod_num} {'[PRI]' if is_primary else '[SEC]'}"
-        cv2.putText(img, pod_label, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (235, 235, 235), 2)
-        cv2.putText(img, mode_txt, (self.w - 155, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.58, mode_col, 2)
+        ammo_str = f" | {ammo}/{cfg.POD_MAG_CAPACITY}" if ammo is not None else ""
+        pod_label = f"W{pod_num} {'[PRI]' if is_primary else '[SEC]'}{ammo_str}"
+        cv2.putText(img, pod_label, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (235, 235, 235), 2)
+        cv2.putText(img, mode_txt, (self.w - 175, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.54, mode_col, 2)
 
         pitch_deg = math.degrees(turret.p1_rad if pod_num == 1 else turret.p2_rad)
         elev_deg = pitch_deg + math.degrees(
             cfg.WING1_ZERO_ELEV_RAD if pod_num == 1 else cfg.WING2_ZERO_ELEV_RAD
         )
         if track is not None and is_primary:
-            spd = float(np.linalg.norm(track.vel))
-            err_mag = math.hypot(opt.err_px[0], opt.err_px[1]) if opt.det_uv else -1.0
-            err_str = f"ERR:{err_mag:.0f}px" if err_mag >= 0 else "ERR:--"
-            footer = f"T{track.track_id} R:{track.range_m:.1f}m V:{spd:.1f}m/s EL:{elev_deg:+.1f} {err_str}"
+            if solution is not None and solution.valid:
+                footer = (
+                    f"T{track.track_id} R:{track.range_m:.1f}m TOF:{solution.tof_s:.2f}s "
+                    f"LD:{solution.lead_angle_deg:.1f}d ERR:{turret.boresight_err_deg:.1f}d"
+                )
+            else:
+                spd = float(np.linalg.norm(track.vel))
+                footer = f"T{track.track_id} R:{track.range_m:.1f}m V:{spd:.1f}m/s EL:{elev_deg:+.1f}"
         else:
             footer = f"YAW:{math.degrees(turret.yaw_rad):+.1f} EL:{elev_deg:+.1f}"
 
-        cv2.putText(img, footer, (10, self.h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (215, 235, 215), 1)
+        cv2.putText(img, footer, (10, self.h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 235, 215), 1)
+
+        # SPLASH kill confirmation banner
+        if is_primary and splash_text:
+            cv2.rectangle(img, (cx - 115, 44), (cx + 115, 76), (20, 140, 30), -1)
+            cv2.rectangle(img, (cx - 115, 44), (cx + 115, 76), (120, 255, 140), 1)
+            cv2.putText(img, splash_text, (cx - 98, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (255, 255, 255), 2)
+
         return img
 
     def draw_radar_ppi(
@@ -239,18 +301,27 @@ class OpticalTracker:
         primary_id: Optional[int],
         turret: TurretState,
         size: int = 360,
+        wave_num: Optional[int] = None,
+        kills: Optional[int] = None,
+        breaches: Optional[int] = None,
+        shots_fired: Optional[int] = None,
+        weapons_free: Optional[bool] = None,
+        projectile_positions: Optional[List[np.ndarray]] = None,
     ) -> np.ndarray:
-        """Top-down 2D PPI radar display showing turret heading, active FOV, and Kalman tracks."""
+        """Top-down 2D PPI radar display showing turret FOV, Kalman tracks, tracers, and combat stats."""
         panel = np.full((size, size, 3), (14, 20, 18), dtype=np.uint8)
         c = size // 2
         max_r_px = (size // 2) - 24
         scale = max_r_px / cfg.ARENA_RADIUS_M
 
-        # Range rings (10m, 20m, 30m)
         for ring_m in (10, 20, 30):
             r_px = int(ring_m * scale)
             cv2.circle(panel, (c, c), r_px, (35, 70, 50), 1)
             cv2.putText(panel, f"{ring_m}m", (c + 3, c - r_px + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (70, 130, 90), 1)
+
+        # Inner defense perimeter ring
+        perim_px = max(4, int(cfg.DEFENSE_PERIMETER_M * scale))
+        cv2.circle(panel, (c, c), perim_px, (40, 50, 150), 1)
 
         cv2.line(panel, (c, 16), (c, size - 16), (25, 50, 38), 1)
         cv2.line(panel, (16, c), (size - 16, c), (25, 50, 38), 1)
@@ -267,6 +338,14 @@ class OpticalTracker:
             ey = int(c - max_r_px * math.sin(ang))
             cv2.line(panel, (c, c), (ex, ey), col, thick)
 
+        # Active tracers in flight (bright gold dots)
+        if projectile_positions:
+            for p in projectile_positions:
+                px = int(c + float(p[0]) * scale)
+                py = int(c - float(p[1]) * scale)
+                if 0 <= px < size and 0 <= py < size:
+                    cv2.circle(panel, (px, py), 2, (40, 210, 255), -1)
+
         # Plot Kalman tracks & velocity vectors
         for tr in tracks:
             px = int(c + float(tr.pos[0]) * scale)
@@ -281,14 +360,30 @@ class OpticalTracker:
             cv2.putText(panel, f"T{tr.track_id}", (px + 7, py - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1)
 
         cv2.circle(panel, (c, c), 4, (240, 240, 240), -1)
-        cv2.putText(panel, "RADAR PPI (KF)", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (120, 230, 150), 1)
-        cv2.putText(
-            panel,
-            f"TRACKS:{len(tracks)}  POD:W{turret.active_pod}",
-            (10, size - 10),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.44,
-            (160, 210, 180),
-            1,
-        )
+
+        if wave_num is not None:
+            w_txt = "WPN:FREE" if weapons_free else "WPN:HOLD"
+            w_col = (80, 255, 120) if weapons_free else (80, 180, 255)
+            cv2.putText(panel, f"WAVE {wave_num}", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (140, 235, 170), 1)
+            cv2.putText(panel, w_txt, (size - 98, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.46, w_col, 1)
+            cv2.putText(
+                panel,
+                f"KILLS:{kills or 0}  RDS:{shots_fired or 0}  BRCH:{breaches or 0}",
+                (10, size - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (170, 220, 190),
+                1,
+            )
+        else:
+            cv2.putText(panel, "RADAR PPI (KF)", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (120, 230, 150), 1)
+            cv2.putText(
+                panel,
+                f"TRACKS:{len(tracks)}  POD:W{turret.active_pod}",
+                (10, size - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                (160, 210, 180),
+                1,
+            )
         return panel
