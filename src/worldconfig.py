@@ -1,3 +1,7 @@
+'''
+overall world config files
+'''
+
 from pathlib import Path
 import math
 import numpy as np
@@ -20,6 +24,7 @@ PITCH2_ACTUATOR = "pitch2_motor"
 
 CAM_WING1 = "cam_wing1"
 CAM_WING2 = "cam_wing2"
+CAM_FPV = "cam_fpv"
 
 MUZZLE_WING1 = "muzzle_wing1"
 MUZZLE_WING2 = "muzzle_wing2"
@@ -31,7 +36,7 @@ PIN2_POS = np.array([-0.07004, -0.00039, 0.27116], dtype=np.float64)
 WING1_ZERO_ELEV_RAD = math.radians(23.0)
 WING2_ZERO_ELEV_RAD = math.radians(22.0)
 
-# Critically damped, numerically stable high-speed servo gains (Kd*dt/I < 0.2)
+# Critically damped, numerically stable high-speed servo gains
 KP_YAW = 85.0
 KD_YAW = 5.0
 KP_PITCH = 35.0
@@ -40,8 +45,8 @@ KD_PITCH = 1.2
 YAW_TORQUE_LIMIT = 80.0
 PITCH_TORQUE_LIMIT = 45.0
 
-MAX_YAW_RATE = 7.5       # rad/s (~430 deg/s crisp slew, zero chatter)
-MAX_PITCH_RATE = 6.0     # rad/s (~340 deg/s)
+MAX_YAW_RATE = 7.5
+MAX_PITCH_RATE = 6.0
 LIMIT_MARGIN_RAD = 0.03
 
 MAX_DRONES = 6
@@ -79,6 +84,7 @@ RELOAD_TIME_S = 2.0
 
 MUZZLE_SPEED_MPS = 68.0
 GRAVITY_Z = -9.81
+PROJ_DRAG_K = 0.025        # quadratic aerodynamic drag parameter (1/m)
 MAX_INTERCEPT_RANGE_M = 28.0
 MAX_TOF_S = 1.15
 POD_MIN_ELEV_DEG = -32.0
@@ -94,3 +100,16 @@ RECOIL_PITCH_KICK_RADS = 0.04
 FIRE_MIN_KF_HITS = 3
 FIRE_AIM_TOL_DEG = 2.6
 FIRE_HOLD_TIME_S = 0.04
+
+# Phase 3.5: C2 Doctrines & Red-Team FPV Pilot
+HOTL_AUTH_WINDOW_S = 2.5
+RWS_YAW_SPEED_RADS = 2.6
+RWS_PITCH_SPEED_RADS = 1.9
+
+FPV_DRONE_ID = 5           # Dedicated Red-Team manual drone slot (drone_5)
+FPV_MAX_SPEED_MPS = 9.0
+FPV_BOOST_SPEED_MPS = 14.0
+FPV_VERT_SPEED_MPS = 5.0
+FPV_YAW_RATE_RADS = 2.5
+FPV_MIN_ALT_M = 0.8
+FPV_MAX_ALT_M = 7.5

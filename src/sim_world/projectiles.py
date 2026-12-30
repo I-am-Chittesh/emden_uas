@@ -1,7 +1,6 @@
 '''
 projectiles control file
 '''
-
 import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -59,7 +58,7 @@ def _point_to_segment_dist_sq(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> fl
 
 
 def _quat_from_z(z_dir: np.ndarray) -> np.ndarray:
-    """Quaternion aligning local +Z (capsule axis) with world launch vector z_dir."""
+    """Quaternion aligning local +Z (capsule axis) with world vector z_dir."""
     z = z_dir / max(float(np.linalg.norm(z_dir)), 1e-9)
     up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     dot = float(np.clip(np.dot(up, z), -1.0, 1.0))
@@ -75,7 +74,7 @@ def _quat_from_z(z_dir: np.ndarray) -> np.ndarray:
 
 
 class ProjectileManager:
-    """6x6 (36-tube) dual-pod kinetic launcher with auto-reload & continuous swept hit detection."""
+    """6x6 (36-tube) dual-pod kinetic launcher with wind/drag physics & swept hit detection."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, seed: int = 101):
         self.model = model
@@ -134,6 +133,7 @@ class ProjectileManager:
         self.data.qpos[qa : qa + 3] = [px, py, cfg.PROJ_STANDBY_Z]
         self.data.qpos[qa + 3 : qa + 7] = [1.0, 0.0, 0.0, 0.0]
         self.data.qvel[va : va + 6] = 0.0
+        self.data.xfrc_applied[slot.body_id, :] = 0.0
 
     def reset(self, reload_ammo: bool = True) -> None:
         for slot in self.slots:
@@ -146,7 +146,6 @@ class ProjectileManager:
         mujoco.mj_forward(self.model, self.data)
 
     def start_reload(self, pod: int, sim_time: float) -> bool:
-        """Starts a timed reload cycle on a pod if it is not full and not already reloading."""
         if self.reloading[pod] or self.ammo[pod] >= cfg.POD_MAG_CAPACITY:
             return False
         self.reloading[pod] = True
@@ -166,7 +165,6 @@ class ProjectileManager:
         self._fill_pod(2)
 
     def update_reloads(self, sim_time: float) -> List[int]:
-        """Advances active pod reloads and returns pod IDs that just completed reloading."""
         completed: List[int] = []
         for pod in (1, 2):
             if self.reloading[pod] and sim_time >= self.reload_end[pod]:
@@ -187,7 +185,6 @@ class ProjectileManager:
         }
 
     def get_tube_pose(self, pod: int, tube_idx: int) -> Tuple[np.ndarray, np.ndarray]:
-        """World position & unit boresight vector of specific (row, col) tube in the 6x6 array."""
         sid = self.site_m1 if pod == 1 else self.site_m2
         center = self.data.site_xpos[sid].copy()
         R = self.data.site_xmat[sid].reshape(3, 3)
@@ -215,7 +212,6 @@ class ProjectileManager:
         sim_time: float,
         target_id: Optional[int] = None,
     ) -> Optional[FireEvent]:
-        """Launches one velocity-aligned kinetic tracer from the next tube in the 6x6 matrix."""
         if not self.can_fire(pod, sim_time) or not self.slots:
             return None
 
@@ -242,6 +238,7 @@ class ProjectileManager:
         self.data.qpos[qa + 3 : qa + 7] = _quat_from_z(launch_dir)
         self.data.qvel[va : va + 3] = launch_vel
         self.data.qvel[va + 3 : va + 6] = 0.0
+        self.data.xfrc_applied[slot.body_id, :] = 0.0
 
         slot.active = True
         slot.pod = pod
@@ -257,7 +254,6 @@ class ProjectileManager:
         self.last_fire_time[pod] = sim_time
         self.total_fired += 1
 
-        # Automatically trigger reload sequence as soon as the 36th tube empties
         if self.ammo[pod] <= 0:
             self.start_reload(pod, sim_time)
 
@@ -268,6 +264,33 @@ class ProjectileManager:
             tube_pos=tube_pos,
             launch_dir=launch_dir,
         )
+
+    def apply_aerodynamics(
+        self,
+        wind_vel: np.ndarray,
+        drag_k: float = cfg.PROJ_DRAG_K,
+    ) -> None:
+        """Applies quadratic drag + 3D crosswind force to all airborne projectiles before mj_step."""
+        if drag_k <= 0.0:
+            for slot in self.slots:
+                self.data.xfrc_applied[slot.body_id, :] = 0.0
+            return
+
+        wx, wy, wz = float(wind_vel[0]), float(wind_vel[1]), float(wind_vel[2])
+        for slot in self.slots:
+            if not slot.active:
+                self.data.xfrc_applied[slot.body_id, :] = 0.0
+                continue
+            va = slot.qvel_adr
+            rx = float(self.data.qvel[va]) - wx
+            ry = float(self.data.qvel[va + 1]) - wy
+            rz = float(self.data.qvel[va + 2]) - wz
+            spd = math.sqrt(rx * rx + ry * ry + rz * rz)
+            coeff = -(slot.mass * drag_k * spd)
+            self.data.xfrc_applied[slot.body_id, 0] = coeff * rx
+            self.data.xfrc_applied[slot.body_id, 1] = coeff * ry
+            self.data.xfrc_applied[slot.body_id, 2] = coeff * rz
+            self.data.xfrc_applied[slot.body_id, 3:] = 0.0
 
     def step_and_check_hits(self, sim_time: float, swarm) -> List[HitEvent]:
         """Runs continuous swept segment-to-sphere hit detection against all active drones."""
@@ -318,6 +341,11 @@ class ProjectileManager:
             ):
                 self._park_slot(slot)
                 continue
+
+            # Keep capsule visually aligned along its curved velocity vector
+            vel = self.data.qvel[va : va + 3]
+            if float(np.dot(vel, vel)) > 1.0:
+                self.data.qpos[qa + 3 : qa + 7] = _quat_from_z(vel)
 
             slot.prev_pos = curr_pos
 
