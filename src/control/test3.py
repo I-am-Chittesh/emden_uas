@@ -1,6 +1,3 @@
-'''
-phase 3 test file
-'''
 import sys
 import math
 import time
@@ -31,7 +28,7 @@ class MuzzleFlashFX:
     pos: np.ndarray
     direction: np.ndarray
     start_t: float
-    duration: float = 0.055
+    duration: float = 0.045
 
 
 @dataclass
@@ -39,14 +36,14 @@ class ExplosionFX:
     pos: np.ndarray
     start_t: float
     spark_dirs: np.ndarray
-    duration: float = 0.65
+    duration: float = 0.45
 
 
 @dataclass
 class SmokePuffFX:
     pos: np.ndarray
     start_t: float
-    duration: float = 0.55
+    duration: float = 0.45
 
 
 def _scn_sphere(scn, pos, radius: float, rgba) -> None:
@@ -93,67 +90,48 @@ def render_3d_tactical_vfx(
     flashes: List[MuzzleFlashFX],
     explosions: List[ExplosionFX],
     smokes: List[SmokePuffFX],
+    show_overlays: bool = True,
 ) -> None:
-    """Draws live 3D defense VFX in the MuJoCo viewer without affecting physics."""
+    """Clean, tight 3D combat VFX without oversized visual clutter."""
     scn = viewer.user_scn
     scn.ngeom = 0
 
-    # 1. Rotating ground search-radar sweep beam around Emden's pad
-    sweep_ang = (sim_t * 3.8) % (2.0 * math.pi)
-    r_from = np.array([0.0, 0.0, 0.06], dtype=np.float64)
-    r_to = np.array([17.5 * math.cos(sweep_ang), 17.5 * math.sin(sweep_ang), 0.06], dtype=np.float64)
-    _scn_capsule(scn, r_from, r_to, 0.018, [0.15, 0.95, 0.45, 0.32])
-
-    # 2. Active target designation laser + 3D ballistic lead parabola
-    if primary_pos is not None:
+    if show_overlays and primary_pos is not None:
         if fsm_state == FireControlState.FIRING:
-            lcol = [1.0, 0.20, 0.15, 0.55]
+            lcol = [1.0, 0.22, 0.15, 0.38]
         elif fsm_state == FireControlState.LEAD_CONVERGED:
-            lcol = [0.15, 1.0, 0.35, 0.45]
+            lcol = [0.15, 0.95, 0.35, 0.30]
         else:
-            lcol = [1.0, 0.78, 0.10, 0.32]
-        _scn_capsule(scn, muzzle_pos, primary_pos, 0.010, lcol)
+            lcol = [1.0, 0.78, 0.12, 0.22]
+        _scn_capsule(scn, muzzle_pos, primary_pos, 0.004, lcol)
 
         if solution is not None and solution.valid:
-            # Draw 6-segment predicted gravity-curved trajectory arc
-            g_vec = np.array([0.0, 0.0, cfg.GRAVITY_Z], dtype=np.float64)
-            v_vec = solution.launch_dir * cfg.MUZZLE_SPEED_MPS
-            n_seg = 6
-            prev_p = muzzle_pos
-            for k in range(1, n_seg + 1):
-                tk = solution.tof_s * (k / n_seg)
-                pk = muzzle_pos + v_vec * tk + 0.5 * g_vec * (tk * tk)
-                _scn_capsule(scn, prev_p, pk, 0.012, [0.10, 0.88, 1.0, 0.42])
-                prev_p = pk
-            _scn_sphere(scn, solution.intercept_pos, 0.13, [0.10, 0.92, 1.0, 0.50])
+            _scn_sphere(scn, solution.intercept_pos, 0.075, [0.15, 0.90, 1.0, 0.45])
 
-    # 3. Per-tube muzzle flashes
+    # Crisp per-tube muzzle flash
     for fx in flashes:
         u = (sim_t - fx.start_t) / fx.duration
         if 0.0 <= u <= 1.0:
-            r = 0.085 * (1.0 - 0.65 * u)
-            tip = fx.pos + fx.direction * (0.24 * (1.0 - 0.3 * u))
-            _scn_sphere(scn, fx.pos + fx.direction * 0.06, r, [1.0, 0.90, 0.35, 0.90 * (1.0 - u)])
-            _scn_capsule(scn, fx.pos, tip, 0.025 * (1.0 - 0.5 * u), [1.0, 0.55, 0.10, 0.85 * (1.0 - u)])
+            tip = fx.pos + fx.direction * (0.14 * (1.0 - 0.3 * u))
+            _scn_capsule(scn, fx.pos, tip, 0.014 * (1.0 - 0.5 * u), [1.0, 0.72, 0.18, 0.85 * (1.0 - u)])
 
-    # 4. Kinetic kill explosions (fireball core + expanding shockwave + flying sparks)
+    # Compact mid-air kinetic hit flash + debris sparks
     for ex in explosions:
         u = (sim_t - ex.start_t) / ex.duration
         if 0.0 <= u <= 1.0:
-            core_r = 0.20 + 0.65 * math.sin(min(1.0, u * 1.4) * math.pi * 0.5)
-            alpha_core = max(0.0, 0.92 * (1.0 - u))
-            _scn_sphere(scn, ex.pos, core_r * 0.55, [1.0, 0.95, 0.65, alpha_core])
-            _scn_sphere(scn, ex.pos, core_r, [1.0, 0.42, 0.08, alpha_core * 0.65])
-            _scn_sphere(scn, ex.pos, 0.35 + 1.55 * u, [1.0, 0.75, 0.35, max(0.0, 0.30 * (1.0 - u))])
+            alpha = max(0.0, 0.88 * (1.0 - u))
+            r = 0.12 + 0.24 * math.sin(min(1.0, u * 1.6) * math.pi * 0.5)
+            _scn_sphere(scn, ex.pos, r * 0.55, [1.0, 0.95, 0.70, alpha])
+            _scn_sphere(scn, ex.pos, r, [1.0, 0.45, 0.08, alpha * 0.55])
             for dvec in ex.spark_dirs:
-                sp = ex.pos + dvec * (2.6 * u) + np.array([0.0, 0.0, -1.8 * u * u])
-                _scn_sphere(scn, sp, 0.055 * (1.0 - 0.5 * u), [1.0, 0.72, 0.15, alpha_core])
+                sp = ex.pos + dvec * (1.4 * u) + np.array([0.0, 0.0, -1.6 * u * u])
+                _scn_sphere(scn, sp, 0.025 * (1.0 - 0.5 * u), [1.0, 0.75, 0.20, alpha])
 
-    # 5. Trailing smoke puffs behind crashing drones
+    # Light crash smoke behind falling drones
     for sm in smokes:
         u = (sim_t - sm.start_t) / sm.duration
         if 0.0 <= u <= 1.0:
-            _scn_sphere(scn, sm.pos, 0.09 + 0.16 * u, [0.22, 0.22, 0.24, 0.55 * (1.0 - u)])
+            _scn_sphere(scn, sm.pos, 0.05 + 0.09 * u, [0.22, 0.22, 0.24, 0.42 * (1.0 - u)])
 
 
 def pick_targets(tracks, forced_id: Optional[int]):
@@ -197,6 +175,7 @@ def main():
     optical_confirmed = False
     optical_coast_until = -1.0
     last_primary_id: Optional[int] = None
+    show_3d_overlays = True
 
     total_kills = 0
     total_breaches = 0
@@ -219,27 +198,32 @@ def main():
     print("Controls (click OpenCV HUD window):")
     print("  F     : toggle WEAPONS FREE / HOLD")
     print("  R     : tactical reload pods (2.0s cycle)")
+    print("  V     : toggle 3D laser/lead overlays")
     print("  SPACE : cycle priority target manually")
     print("  A     : automatic threat ranking")
     print("  N     : launch next wave immediately")
     print("  ESC/Q : quit")
 
+    target_frame_dt = 1.0 / 60.0
+
     with mujoco.viewer.launch_passive(model, data) as viewer:
-        # Framed tighter so turret 6x6 salvoes AND close-in intercepts share the viewport
         viewer.cam.lookat[:] = [0.0, 0.0, 1.4]
         viewer.cam.distance = 10.5
         viewer.cam.elevation = -18.0
         viewer.cam.azimuth = 132.0
 
         prev_wall = time.perf_counter()
+        sim_accum = 0.0
 
         while viewer.is_running():
-            now_wall = time.perf_counter()
-            wall_dt = float(np.clip(now_wall - prev_wall, 0.012, 0.045))
-            prev_wall = now_wall
+            frame_start = time.perf_counter()
+            wall_dt = min(frame_start - prev_wall, 0.05)
+            prev_wall = frame_start
+            sim_accum += wall_dt
 
-            # Adaptive real-time substepping: guarantees true 1.0x wall-clock speed
-            n_substeps = max(6, min(22, int(round(wall_dt / model.opt.timestep))))
+            # Exact 1.0x real-time fixed-step accumulator
+            n_substeps = max(1, int(sim_accum / model.opt.timestep))
+            sim_accum -= n_substeps * model.opt.timestep
 
             primary = None
             secondary = None
@@ -251,17 +235,14 @@ def main():
             for _ in range(n_substeps):
                 sim_t = float(data.time)
 
-                # 1. Advance timed pod reloads
                 for reloaded_pod in proj_mgr.update_reloads(sim_t):
                     print(f"[t={sim_t:6.2f}s] POD W{reloaded_pod} RELOAD COMPLETE (36/36 READY)")
 
-                # 2. Drone swarm flight & perimeter breach checks
                 breached = swarm.apply_flight_forces()
                 for bid in breached:
                     total_breaches += 1
-                    print(f"[t={sim_t:6.2f}s] BREACH! Hostile T{bid} penetrated 2.0m defense perimeter!")
+                    print(f"[t={sim_t:6.2f}s] BREACH! Hostile T{bid} penetrated defense perimeter!")
 
-                # 3. Search radar + 3D Kalman Filter
                 tracks = radar.step(sim_t, swarm.get_active_positions())
                 primary, secondary = pick_targets(tracks, forced_target_id)
 
@@ -273,7 +254,6 @@ def main():
                     fsm.converged_since = None
                     last_primary_id = primary.track_id if primary is not None else None
 
-                # 4. Gravity-compensated ballistic lead solver
                 aim_pos = None
                 if primary is not None:
                     muzzle_pos, _ = controller.get_muzzle_pose(controller.active_pod)
@@ -284,7 +264,6 @@ def main():
 
                 sec_pos = secondary.pos if secondary is not None else None
 
-                # 5. High-speed turret GNC with automatic pod handoff during reload
                 turret_state = controller.step(
                     primary_pos=aim_pos,
                     secondary_pos=sec_pos,
@@ -295,7 +274,6 @@ def main():
                     pod_reloading=proj_mgr.reloading,
                 )
 
-                # 6. Fire-control FSM & 6x6 barrel firing
                 active_pod = turret_state.active_pod
                 opt_valid_now = optical_confirmed or (sim_t <= optical_coast_until)
                 fsm_state, should_fire = fsm.update(
@@ -321,17 +299,15 @@ def main():
                         if proj_mgr.reloading[active_pod]:
                             print(f"[t={sim_t:6.2f}s] POD W{active_pod} EMPTY -> AUTO-RELOADING (2.0s)")
 
-                # 7. Physics step
                 mujoco.mj_step(model, data)
 
-                # 8. Continuous swept hit detection & explosion VFX
                 hits = proj_mgr.step_and_check_hits(float(data.time), swarm)
                 for h in hits:
                     total_kills += 1
                     hit_log.append(h)
                     splash_text = f"SPLASH T{h.drone_id} | {h.range_m:.1f}m"
                     splash_until = float(data.time) + 1.8
-                    sparks = vfx_rng.normal(0.0, 1.0, size=(7, 3))
+                    sparks = vfx_rng.normal(0.0, 1.0, size=(6, 3))
                     sparks /= np.linalg.norm(sparks, axis=1, keepdims=True)
                     explosions.append(ExplosionFX(h.hit_pos.copy(), float(data.time), sparks))
                     if forced_target_id == h.drone_id:
@@ -342,13 +318,11 @@ def main():
                         f"W1:{proj_mgr.ammo[1]:02d}/36 W2:{proj_mgr.ammo[2]:02d}/36"
                     )
 
-                # 9. Spawn crash smoke behind falling neutralized drones
-                if (float(data.time) - last_smoke_t) >= 0.045:
+                if (float(data.time) - last_smoke_t) >= 0.055:
                     last_smoke_t = float(data.time)
                     for fpos in swarm.get_falling_positions():
                         smokes.append(SmokePuffFX(fpos, float(data.time)))
 
-                # 10. Auto-advance waves 2.2s after clear
                 if swarm.active_count() == 0:
                     if wave_cleared_at is None:
                         wave_cleared_at = float(data.time)
@@ -366,13 +340,11 @@ def main():
                 else:
                     wave_cleared_at = None
 
-            # Prune expired 3D VFX
             now_sim = float(data.time)
             flashes = [f for f in flashes if (now_sim - f.start_t) <= f.duration]
             explosions = [e for e in explosions if (now_sim - e.start_t) <= e.duration]
             smokes = [s for s in smokes if (now_sim - s.start_t) <= s.duration]
 
-            # Update 3D tactical VFX & sync viewer
             active_muzzle, _ = controller.get_muzzle_pose(turret_state.active_pod)
             with viewer.lock():
                 render_3d_tactical_vfx(
@@ -385,10 +357,10 @@ def main():
                     flashes,
                     explosions,
                     smokes,
+                    show_overlays=show_3d_overlays,
                 )
             viewer.sync()
 
-            # Render active pod every frame; standby pod every 2nd frame for snappy FPS
             frame_idx += 1
             if turret_state.active_pod == 1 or (frame_idx % 2 == 0):
                 renderer.update_scene(data, camera=cfg.CAM_WING1)
@@ -466,6 +438,9 @@ def main():
             elif key == ord("f"):
                 fsm.weapons_free = not fsm.weapons_free
                 print("Weapons:", "FREE" if fsm.weapons_free else "HOLD")
+            elif key == ord("v"):
+                show_3d_overlays = not show_3d_overlays
+                print("3D Overlays:", "ON" if show_3d_overlays else "OFF")
             elif key == ord("r"):
                 started = proj_mgr.start_reload_all(now_sim)
                 if started:
@@ -491,6 +466,12 @@ def main():
                 forced_target_id = None
                 n_spawn = swarm.spawn_combat_wave(wave_num)
                 print(f"Launched Wave {wave_num} ({n_spawn} hostile UAS)")
+
+            # Real-time 60 FPS pacing
+            elapsed = time.perf_counter() - frame_start
+            sleep_s = target_frame_dt - elapsed
+            if sleep_s > 0:
+                time.sleep(sleep_s)
 
     renderer.close()
     cv2.destroyAllWindows()

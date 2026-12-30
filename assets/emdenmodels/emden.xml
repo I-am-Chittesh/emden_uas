@@ -17,7 +17,7 @@
       <geom name="base_geom" type="mesh" mesh="base_mesh" material="dark_metal" mass="15.0"/>
 
       <body name="emden_head" pos="0 0 0">
-        <joint name="yaw_joint" type="hinge" pos="0 0 0" axis="0 0 1" damping="0.35"/>
+        <joint name="yaw_joint" type="hinge" pos="0 0 0" axis="0 0 1" damping="1.5"/>
         <geom name="head_geom"   type="mesh" mesh="head_mesh"   material="light_metal" mass="6.0"/>
         <geom name="shaft1_geom" type="mesh" mesh="shaft1_mesh" material="dark_metal"  mass="0.4"/>
         <geom name="shaft2_geom" type="mesh" mesh="shaft2_mesh" material="dark_metal"  mass="0.4"/>
@@ -34,7 +34,7 @@
                  axis="0 -1 0"
                  limited="true" range="-1.0950 0.1800"
                  solreflimit="0.005 1" solimplimit="0.95 0.99 0.001"
-                 damping="0.35"/>
+                 damping="1.2"/>
           <geom name="wing1_geom" type="mesh" mesh="wing1_mesh" material="dark_metal" mass="2.4"/>
           <site name="muzzle_wing1"
                 pos="0.168 0.0 0.295"
@@ -52,7 +52,7 @@
                  axis="0 1 0"
                  limited="true" range="-1.0800 0.1950"
                  solreflimit="0.005 1" solimplimit="0.95 0.99 0.001"
-                 damping="0.35"/>
+                 damping="1.2"/>
           <geom name="wing2_geom" type="mesh" mesh="wing2_mesh" material="dark_metal" mass="2.4"/>
           <site name="muzzle_wing2"
                 pos="-0.168 0.0 0.295"
@@ -77,8 +77,8 @@
   </contact>
 
   <actuator>
-    <motor name="yaw_motor"    joint="yaw_joint"   ctrllimited="true" ctrlrange="-180 180"/>
-    <motor name="pitch1_motor" joint="pitch_wing1" ctrllimited="true" ctrlrange="-100 100"/>
-    <motor name="pitch2_motor" joint="pitch_wing2" ctrllimited="true" ctrlrange="-100 100"/>
+    <motor name="yaw_motor"    joint="yaw_joint"   ctrllimited="true" ctrlrange="-80 80"/>
+    <motor name="pitch1_motor" joint="pitch_wing1" ctrllimited="true" ctrlrange="-45 45"/>
+    <motor name="pitch2_motor" joint="pitch_wing2" ctrllimited="true" ctrlrange="-45 45"/>
   </actuator>
 </mujoco>

@@ -1,6 +1,3 @@
-'''
-ballistics gen for emden
-'''
 import math
 from dataclasses import dataclass
 from enum import Enum
@@ -15,9 +12,10 @@ class FireControlState(Enum):
     SEARCH = "SEARCH"
     RADAR_TRACK = "RADAR TRACK"
     OPTICAL_LOCK = "OPTICAL LOCK"
-    LEAD_CONVERGED = "LEAD CONVERGED"
-    FIRING = "FIRING"
-    OUT_OF_ENVELOPE = "OUT OF ENVELOPE"
+    LEAD_CONVERGED = "LEAD LOCKED"
+    FIRING = "ENGAGING"
+    RELOADING = "RELOADING"
+    OUT_OF_ENVELOPE = "OUT OF ENV"
     WINCHESTER = "NO AMMO"
 
 
@@ -26,9 +24,9 @@ class BallisticSolution:
     valid: bool
     in_envelope: bool
     tof_s: float
-    intercept_pos: np.ndarray     # 3D point where projectile & drone meet
-    aim_pos: np.ndarray           # 3D point barrel aims at (elevated for gravity drop)
-    launch_dir: np.ndarray        # unit launch vector
+    intercept_pos: np.ndarray
+    aim_pos: np.ndarray
+    launch_dir: np.ndarray
     lead_angle_deg: float
     gravity_drop_m: float
     aim_elev_deg: float
@@ -57,7 +55,7 @@ class BallisticSolver:
         """Solve ||(r + v*t - 0.5*g*t^2)|| = v0 * t for minimum positive time-of-flight."""
         r = np.asarray(target_pos, dtype=np.float64) - np.asarray(muzzle_pos, dtype=np.float64)
         v = np.asarray(target_vel, dtype=np.float64)
-        a = -0.5 * self.g  # +4.905 m/s^2 upward compensation
+        a = -0.5 * self.g
 
         dist = float(np.linalg.norm(r))
         if dist < 0.8 or dist > cfg.MAX_INTERCEPT_RANGE_M:
@@ -74,7 +72,6 @@ class BallisticSolver:
                 reason="RANGE",
             )
 
-        # Quartic polynomial: ||r + v*t + a*t^2||^2 - (v0*t)^2 = 0
         c4 = float(np.dot(a, a))
         c3 = 2.0 * float(np.dot(v, a))
         c2 = float(np.dot(v, v)) + 2.0 * float(np.dot(r, a)) - (self.v0 * self.v0)
@@ -104,7 +101,6 @@ class BallisticSolver:
 
         t = min(real_pos)
 
-        # Two Newton-Raphson polish iterations for machine precision
         for _ in range(2):
             d = r + v * t + a * (t * t)
             dp = v + 2.0 * a * t
@@ -116,20 +112,19 @@ class BallisticSolver:
                     t = t_next
 
         intercept_pos = np.asarray(target_pos, dtype=np.float64) + v * t
-        drop_vec = -0.5 * self.g * (t * t)  # upward vector compensating gravity drop
+        drop_vec = -0.5 * self.g * (t * t)
         aim_pos = intercept_pos + drop_vec
         aim_rel = aim_pos - np.asarray(muzzle_pos, dtype=np.float64)
         aim_norm = float(np.linalg.norm(aim_rel))
         launch_dir = aim_rel / max(aim_norm, 1e-6)
 
-        # Lead angle between raw LOS and ballistic aim vector
         los_dir = r / max(dist, 1e-6)
         cos_lead = float(np.clip(np.dot(los_dir, launch_dir), -1.0, 1.0))
         lead_deg = math.degrees(math.acos(cos_lead))
 
         horiz = math.hypot(float(launch_dir[0]), float(launch_dir[1]))
         aim_elev_deg = math.degrees(math.atan2(float(launch_dir[2]), max(horiz, 1e-6)))
-        in_env = (self.min_elev_deg <= aim_elev_deg <= self.max_elev_deg) and (intercept_pos[2] > 0.35)
+        in_env = (self.min_elev_deg <= aim_elev_deg <= self.max_elev_deg) and (intercept_pos[2] > 0.30)
 
         return BallisticSolution(
             valid=True,
@@ -146,7 +141,7 @@ class BallisticSolver:
 
 
 class FireControlFSM:
-    """State machine gating autonomous kinetic engagement."""
+    """State machine gating autonomous kinetic engagement with reload awareness."""
 
     def __init__(self):
         self.state = FireControlState.SEARCH
@@ -166,8 +161,14 @@ class FireControlFSM:
         solution: Optional[BallisticSolution],
         boresight_err_deg: float,
         ammo_remaining: int,
+        is_reloading: bool = False,
     ) -> tuple[FireControlState, bool]:
         """Returns (current_state, should_fire_now)."""
+        if is_reloading:
+            self.state = FireControlState.RELOADING
+            self.converged_since = None
+            return self.state, False
+
         if not has_track:
             self.state = FireControlState.SEARCH
             self.converged_since = None
