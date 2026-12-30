@@ -9,40 +9,84 @@ import mujoco.viewer
 import cv2
 
 MODEL_PATH = "assets/world.xml"
+RENDER_W, RENDER_H = 480, 360
+SUBSTEPS = 8  # 8 * 0.002s = 16ms per rendered frame (~60 FPS)
+
 
 def main():
     model = mujoco.MjModel.from_xml_path(MODEL_PATH)
     data = mujoco.MjData(model)
-    renderer = mujoco.Renderer(model, height=360, width=480)
+    renderer = mujoco.Renderer(model, height=RENDER_H, width=RENDER_W)
 
-    print("Joints:", [model.joint(i).name for i in range(model.njnt)])
+    # Resolve joint and actuator indices by name
+    j_yaw = model.joint("yaw_joint").id
+    j_p1 = model.joint("pitch_wing1").id
+    j_p2 = model.joint("pitch_wing2").id
+
+    q_yaw, v_yaw = model.jnt_qposadr[j_yaw], model.jnt_dofadr[j_yaw]
+    q_p1, v_p1 = model.jnt_qposadr[j_p1], model.jnt_dofadr[j_p1]
+    q_p2, v_p2 = model.jnt_qposadr[j_p2], model.jnt_dofadr[j_p2]
+
+    a_yaw = model.actuator("yaw_motor").id
+    a_p1 = model.actuator("pitch1_motor").id
+    a_p2 = model.actuator("pitch2_motor").id
+
+    print("Loaded joints:", [model.joint(i).name for i in range(model.njnt)])
 
     with mujoco.viewer.launch_passive(model, data) as viewer:
-        t0 = time.time()
         while viewer.is_running():
-            t = time.time() - t0
+            frame_start = time.perf_counter()
 
-            # Gentle sine-wave sweep to verify joint axes & limits
-            data.ctrl[0] = 5.0 * math.sin(0.8 * t)   # yaw
-            data.ctrl[1] = 2.0 * math.sin(1.2 * t)   # pitch_wing1
-            data.ctrl[2] = 2.0 * math.sin(1.2 * t)   # pitch_wing2
+            for _ in range(SUBSTEPS):
+                t = data.time
 
-            mujoco.mj_step(model, data)
+                # Smooth symmetric sweep: yaw +/-90 deg, pitch 0 to +45 deg
+                target_yaw = 1.57 * math.sin(0.5 * t)
+                target_pitch = 0.40 + 0.35 * math.sin(1.2 * t)
+
+                # PD control + exact MuJoCo gravity/Coriolis compensation
+                data.ctrl[a_yaw] = (
+                    40.0 * (target_yaw - data.qpos[q_yaw])
+                    - 6.0 * data.qvel[v_yaw]
+                    + data.qfrc_bias[v_yaw]
+                )
+                data.ctrl[a_p1] = (
+                    60.0 * (target_pitch - data.qpos[q_p1])
+                    - 6.0 * data.qvel[v_p1]
+                    + data.qfrc_bias[v_p1]
+                )
+                data.ctrl[a_p2] = (
+                    60.0 * (target_pitch - data.qpos[q_p2])
+                    - 6.0 * data.qvel[v_p2]
+                    + data.qfrc_bias[v_p2]
+                )
+
+                mujoco.mj_step(model, data)
+
             viewer.sync()
 
             # Render both pod cameras side-by-side
             renderer.update_scene(data, camera="cam_wing1")
             img1 = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
+            cv2.putText(img1, "WING 1 (+X)", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
             renderer.update_scene(data, camera="cam_wing2")
             img2 = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
+            cv2.putText(img2, "WING 2 (-X)", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
-            combined = np.hstack((img1, img2))
-            cv2.imshow("Emden Pod Cameras (Wing 1 | Wing 2)", combined)
+            cv2.imshow("Emden Pod Cameras", np.hstack((img1, img2)))
             if cv2.waitKey(1) & 0xFF == 27:  # ESC to quit
                 break
 
+            # Real-time pacing
+            elapsed = time.perf_counter() - frame_start
+            sleep_time = (SUBSTEPS * model.opt.timestep) - elapsed
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+    renderer.close()
     cv2.destroyAllWindows()
+
 
 if __name__ == "__main__":
     main()
