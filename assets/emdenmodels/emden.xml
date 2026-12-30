@@ -34,7 +34,7 @@ emden model for mujoco
 <!-- Pod 1 (Independent Pitch) -->
         <body name="emden_wing1" pos="0 0 0">
           <joint name="pitch_wing1" type="hinge"
-                 pos="0.03789 -0.08217 0.26619"
+                 pos="0.07000 0.00010 0.27111"
                  axis="0 1 0"
                  limited="true" range="-0.5 1.309" damping="5.0"/>
           <geom type="mesh" mesh="wing1_mesh" material="dark_metal" mass="3.0"/>
@@ -47,7 +47,7 @@ emden model for mujoco
         <!-- Pod 2 (Independent Pitch) -->
         <body name="emden_wing2" pos="0 0 0">
           <joint name="pitch_wing2" type="hinge"
-                 pos="-0.03715 -0.05769 0.26619"
+                 pos="-0.07004 -0.00039 0.27116"
                  axis="0 1 0"
                  limited="true" range="-0.5 1.309" damping="5.0"/>
           <geom type="mesh" mesh="wing2_mesh" material="dark_metal" mass="3.0"/>
