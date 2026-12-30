@@ -1,6 +1,7 @@
 '''
-emden model
+emden model for mujoco
 '''
+
 
 <mujoco model="emden_turret">
   <compiler angle="radian" meshdir="emdenmodels" />
@@ -13,8 +14,8 @@ emden model
     <mesh name="wing1_mesh"     file="wing1.STL"            scale="1 1 1"/>
     <mesh name="wing2_mesh"     file="wing2.STL"            scale="1 1 1"/>
 
-    <material name="dark_metal"  rgba="0.18 0.18 0.20 1"/>
-    <material name="light_metal" rgba="0.65 0.68 0.72 1"/>
+    <material name="dark_metal"   rgba="0.18 0.18 0.20 1"/>
+    <material name="light_metal"  rgba="0.65 0.68 0.72 1"/>
     <material name="radome_white" rgba="0.92 0.92 0.92 1"/>
   </asset>
 
@@ -55,7 +56,9 @@ emden model
                   xyaxes="-1 0 0 0 0 1"
                   fovy="25"/>
         </body>
-    </body>
+
+      </body> <!-- end emden_head -->
+    </body>   <!-- end emden_base -->
   </worldbody>
 
   <actuator>
