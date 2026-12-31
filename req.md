@@ -46,3 +46,12 @@ pip install plotly
 ```
 pip install gradio
 ```
+## 9. pytorch
+```
+pip uninstall -y torch torchvision torchaudio
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
+```
+## 10. gymnasium
+```
+pip install onnx onnxslim onnxruntime gymnasium stable-baselines3
+```
