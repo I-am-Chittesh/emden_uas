@@ -1,13 +1,18 @@
 '''
 overall world config files
 '''
-
 from pathlib import Path
 import math
 import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WORLD_XML = str(PROJECT_ROOT / "assets" / "world.xml")
+
+# Phase 4 AI dataset & exported ONNX model paths
+DATASETS_DIR = PROJECT_ROOT / "datasets"
+MODELS_DIR = PROJECT_ROOT / "trainingmodels"
+YOLO_ONNX_PATH = str(MODELS_DIR / "yolo26n_uas.onnx")
+RL_RED_ONNX_PATH = str(MODELS_DIR / "red_policy.onnx")
 
 SIM_DT = 0.002
 SUBSTEPS = 8
@@ -36,7 +41,6 @@ PIN2_POS = np.array([-0.07004, -0.00039, 0.27116], dtype=np.float64)
 WING1_ZERO_ELEV_RAD = math.radians(23.0)
 WING2_ZERO_ELEV_RAD = math.radians(22.0)
 
-# Critically damped, numerically stable high-speed servo gains
 KP_YAW = 85.0
 KD_YAW = 5.0
 KP_PITCH = 35.0
@@ -71,6 +75,10 @@ OPTICAL_FOV_DEG = 35.0
 OPTICAL_LOCK_PX_THRESH = 48.0
 OPTICAL_COAST_S = 0.35
 
+# Stage 4A: YOLO26n ONNX Perception
+YOLO_IMGSZ = 416
+YOLO_CONF_THRESH = 0.30
+
 MAX_PROJECTILES = 16
 PROJ_BODY_PREFIX = "proj_"
 PROJ_STANDBY_XY = (90.0, -90.0)
@@ -78,13 +86,13 @@ PROJ_STANDBY_Z = 0.18
 
 POD_ROWS = 6
 POD_COLS = 6
-POD_MAG_CAPACITY = POD_ROWS * POD_COLS  # 36 tubes per wing (6x6)
+POD_MAG_CAPACITY = POD_ROWS * POD_COLS
 TUBE_PITCH_M = 0.0165
 RELOAD_TIME_S = 2.0
 
 MUZZLE_SPEED_MPS = 68.0
 GRAVITY_Z = -9.81
-PROJ_DRAG_K = 0.025        # quadratic aerodynamic drag parameter (1/m)
+PROJ_DRAG_K = 0.025
 MAX_INTERCEPT_RANGE_M = 28.0
 MAX_TOF_S = 1.15
 POD_MIN_ELEV_DEG = -32.0
@@ -101,15 +109,20 @@ FIRE_MIN_KF_HITS = 3
 FIRE_AIM_TOL_DEG = 2.6
 FIRE_HOLD_TIME_S = 0.04
 
-# Phase 3.5: C2 Doctrines & Red-Team FPV Pilot
 HOTL_AUTH_WINDOW_S = 2.5
 RWS_YAW_SPEED_RADS = 2.6
 RWS_PITCH_SPEED_RADS = 1.9
 
-FPV_DRONE_ID = 5           # Dedicated Red-Team manual drone slot (drone_5)
+FPV_DRONE_ID = 5
 FPV_MAX_SPEED_MPS = 9.0
 FPV_BOOST_SPEED_MPS = 14.0
 FPV_VERT_SPEED_MPS = 5.0
 FPV_YAW_RATE_RADS = 2.5
 FPV_MIN_ALT_M = 0.8
 FPV_MAX_ALT_M = 7.5
+
+# Stage 4B: Adversarial PPO Red-Team Drone
+RL_CONTROL_SUBSTEPS = 10   # 50 Hz RL policy rate (10 * 0.002s = 0.02s)
+RL_MAX_SPEED_MPS = 14.5
+RL_MAX_VERT_MPS = 5.5
+RL_OBS_DIM = 18
