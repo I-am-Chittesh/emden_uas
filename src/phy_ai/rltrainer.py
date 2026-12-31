@@ -1,7 +1,12 @@
+import os
 import sys
 import time
 import argparse
 from pathlib import Path
+
+SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
 
 import numpy as np
 import torch
@@ -12,16 +17,11 @@ from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import BaseCallback
 
-SRC_DIR = str(Path(__file__).resolve().parents[1])
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
-
 import worldconfig as cfg
 from phy_ai.rlenv import EmdenRedTeamEnv
 
 
 def make_env_fn(curriculum_stage: int, seed: int):
-    """Top-level picklable factory for Windows SubprocVecEnv."""
     def _init():
         env = EmdenRedTeamEnv(curriculum_stage=curriculum_stage, max_steps=600, seed=seed)
         return Monitor(env)
@@ -29,8 +29,6 @@ def make_env_fn(curriculum_stage: int, seed: int):
 
 
 class CombatStatsCallback(BaseCallback):
-    """Logs live breach rate, kill rate, and mean closest approach during PPO training."""
-
     def __init__(self, log_every: int = 25000):
         super().__init__()
         self.log_every = log_every
@@ -54,14 +52,12 @@ class CombatStatsCallback(BaseCallback):
             md = float(np.mean(self.ep_min_dist[-n:]))
             print(
                 f"  [Steps {self.num_timesteps:7d}] Last {n:3d} sorties -> "
-                f"Breach: {br:5.1f}% | Shot Down: {kr:5.1f}% | Avg End Dist: {md:4.1f}m"
+                f"Breach: {br:5.1f}% | Shot Down: {kr:5.1f}% | Avg Closest: {md:4.1f}m"
             )
         return True
 
 
 class RedPolicyONNX(nn.Module):
-    """Deterministic actor MLP wrapper matching SB3 PPO predict(deterministic=True)."""
-
     def __init__(self, policy_net: nn.Module, action_net: nn.Module):
         super().__init__()
         self.policy_net = policy_net
@@ -82,7 +78,7 @@ def export_ppo_to_onnx(model: PPO, out_path: Path) -> None:
     export_kwargs = dict(
         input_names=["obs"],
         output_names=["action"],
-        opset_version=13,
+        opset_version=17,
         do_constant_folding=True,
     )
     try:
@@ -90,7 +86,6 @@ def export_ppo_to_onnx(model: PPO, out_path: Path) -> None:
     except TypeError:
         torch.onnx.export(actor, dummy, str(out_path), **export_kwargs)
 
-    # Verify ONNX outputs match PyTorch actor identically
     sess = ort.InferenceSession(str(out_path), providers=["CPUExecutionProvider"])
     test_obs = np.random.uniform(-1.0, 1.0, size=(1, cfg.RL_OBS_DIM)).astype(np.float32)
     with torch.no_grad():
@@ -104,7 +99,6 @@ def export_ppo_to_onnx(model: PPO, out_path: Path) -> None:
 
 
 def evaluate_onnx_policy(onnx_path: Path, n_episodes: int = 40) -> None:
-    """Evaluates the exported ONNX Red-Team attacker against full-strength Stage-1 Emden."""
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     env = EmdenRedTeamEnv(curriculum_stage=1, max_steps=600, seed=9999)
 
@@ -140,7 +134,6 @@ def train_red_team(stage0_steps: int = 120_000, stage1_steps: int = 380_000, n_e
     print(f"=== STAGE 4B: PPO RED-TEAM ADVERSARIAL TRAINING ({stage0_steps + stage1_steps:,} steps, {n_envs} workers) ===")
     vec_cls = SubprocVecEnv if n_envs > 1 else DummyVecEnv
 
-    # Stage 0 Curriculum: learn high-speed approach & perimeter breach
     print(f"\n--- Curriculum Stage 0: Approach & Breach Warmup ({stage0_steps:,} steps) ---")
     env0 = vec_cls([make_env_fn(0, 100 + i) for i in range(n_envs)])
     model = PPO(
@@ -155,14 +148,13 @@ def train_red_team(stage0_steps: int = 120_000, stage1_steps: int = 380_000, n_e
         clip_range=0.2,
         ent_coef=0.01,
         policy_kwargs=dict(net_arch=dict(pi=[64, 64], vf=[64, 64]), activation_fn=nn.Tanh),
-        device="cpu",  # MLP PPO runs fastest on CPU while MuJoCo steps in parallel workers
+        device="cpu",
         verbose=0,
         seed=42,
     )
     model.learn(total_timesteps=stage0_steps, callback=CombatStatsCallback(25_000), progress_bar=False)
     env0.close()
 
-    # Stage 1 Curriculum: evade full-strength Emden (10 rps RK2 crosswind + 7.5 rad/s servos)
     print(f"\n--- Curriculum Stage 1: Full-Strength Emden Evasion ({stage1_steps:,} steps) ---")
     env1 = vec_cls([make_env_fn(1, 500 + i) for i in range(n_envs)])
     model.set_env(env1)

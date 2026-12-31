@@ -1,6 +1,3 @@
-'''
-optical camera vision and hud
-'''
 import math
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -11,6 +8,7 @@ import mujoco
 
 import worldconfig as cfg
 from percept.radars import TrackEstimate
+from percept.yolodetector import YOLOUASDetector, YOLODetection
 from control.controller import TurretState
 from control.ballistics import BallisticSolution, EngagementDoctrine, FireControlState
 from sim_world.swarm import FPVTelemetry
@@ -30,10 +28,12 @@ class OpticalResult:
     cue_d_yaw_rad: float
     cue_d_pitch_rad: float
     area_px: float
+    conf: float = 0.0
+    source: str = "CV"
+    all_dets: Optional[List[YOLODetection]] = None
 
 
 def _draw_brackets(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, col: Tuple[int, int, int], t: int = 2) -> None:
-    """MIL-SPEC corner-bracket target designation box."""
     L = max(6, min(14, (x1 - x0) // 3, (y1 - y0) // 3))
     cv2.line(img, (x0, y0), (x0 + L, y0), col, t)
     cv2.line(img, (x0, y0), (x0, y0 + L), col, t)
@@ -46,9 +46,15 @@ def _draw_brackets(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, col: Tup
 
 
 class OpticalTracker:
-    """Stage 2 narrow-FOV optical tracker + MIL-SPEC C2 Console, PPI Scope, and Red-Team FPV HUD."""
+    """Stage 2 optical tracker (YOLO26n ONNX + OpenCV fallback) & MIL-SPEC C2 Console HUD."""
 
-    def __init__(self, model: mujoco.MjModel, width: int = cfg.RENDER_W, height: int = cfg.RENDER_H):
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        width: int = cfg.RENDER_W,
+        height: int = cfg.RENDER_H,
+        enable_yolo: bool = True,
+    ):
         self.model = model
         self.w = width
         self.h = height
@@ -63,6 +69,18 @@ class OpticalTracker:
             name: (height * 0.5) / math.tan(math.radians(float(model.cam_fovy[cid]) * 0.5))
             for name, cid in self.cam_ids.items()
         }
+
+        self.yolo = YOLOUASDetector() if enable_yolo else None
+        self.use_yolo = bool(self.yolo is not None and self.yolo.available)
+
+    @property
+    def yolo_available(self) -> bool:
+        return bool(self.yolo is not None and self.yolo.available)
+
+    def vision_status_label(self) -> str:
+        if self.use_yolo and self.yolo_available:
+            return f"YOLO26n ({self.yolo.last_ms:4.1f}ms)"
+        return "CV-BLOB"
 
     def project_point(
         self,
@@ -84,13 +102,91 @@ class OpticalTracker:
         v = self.cy - f * (float(p_cam[1]) / depth)
         return u, v, depth
 
-    def track_camera(
+    def _track_yolo(
         self,
         data: mujoco.MjData,
         cam_name: str,
         frame_bgr: np.ndarray,
         radar_track: Optional[TrackEstimate],
     ) -> OpticalResult:
+        dets = self.yolo.detect(frame_bgr)
+        if radar_track is None:
+            return OpticalResult(
+                cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0,
+                conf=0.0, source="YOLO", all_dets=dets,
+            )
+
+        proj = self.project_point(data, cam_name, radar_track.pos)
+        if proj is None:
+            return OpticalResult(
+                cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0,
+                conf=0.0, source="YOLO", all_dets=dets,
+            )
+
+        u_gate, v_gate, _ = proj
+        gate_vis = (-20.0 <= u_gate <= self.w + 20.0 and -20.0 <= v_gate <= self.h + 20.0)
+        gu = int(np.clip(round(u_gate), 0, self.w - 1))
+        gv = int(np.clip(round(v_gate), 0, self.h - 1))
+        if not gate_vis or not dets:
+            return OpticalResult(
+                cam_name, False, gate_vis, (gu, gv) if gate_vis else None, None, None,
+                (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0,
+                conf=0.0, source="YOLO", all_dets=dets,
+            )
+
+        # Associate highest-scoring YOLO UAS detection near the radar Kalman cue
+        best_det = None
+        best_score = -1e9
+        for d in dets:
+            dist_gate = math.hypot(d.center_uv[0] - u_gate, d.center_uv[1] - v_gate)
+            if dist_gate > 115.0:
+                continue
+            score = d.conf * 100.0 - 0.85 * dist_gate
+            if score > best_score:
+                best_score = score
+                best_det = d
+
+        if best_det is None:
+            return OpticalResult(
+                cam_name, False, True, (gu, gv), None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0,
+                conf=0.0, source="YOLO", all_dets=dets,
+            )
+
+        cx_det, cy_det = best_det.center_uv
+        bx, by, bw, bh = best_det.bbox
+        err_u = cx_det - self.cx
+        err_v = cy_det - self.cy
+        f = self.focal_px[cam_name]
+
+        return OpticalResult(
+            cam_name=cam_name,
+            locked=(math.hypot(err_u, err_v) <= cfg.OPTICAL_LOCK_PX_THRESH),
+            gate_visible=True,
+            gate_uv=(gu, gv),
+            det_uv=(int(round(cx_det)), int(round(cy_det))),
+            bbox=best_det.bbox,
+            err_px=(err_u, err_v),
+            d_yaw_rad=-math.atan2(err_u, f),
+            d_pitch_rad=-math.atan2(err_v, f),
+            cue_d_yaw_rad=-math.atan2(cx_det - u_gate, f),
+            cue_d_pitch_rad=-math.atan2(cy_det - v_gate, f),
+            area_px=float(bw * bh),
+            conf=best_det.conf,
+            source="YOLO",
+            all_dets=dets,
+        )
+
+    def track_camera(
+        self,
+        data: mujoco.MjData,
+        cam_name: str,
+        frame_bgr: np.ndarray,
+        radar_track: Optional[TrackEstimate],
+        allow_yolo: bool = True,
+    ) -> OpticalResult:
+        if allow_yolo and self.use_yolo and self.yolo_available:
+            return self._track_yolo(data, cam_name, frame_bgr, radar_track)
+
         if radar_track is None:
             return OpticalResult(
                 cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0
@@ -165,25 +261,21 @@ class OpticalTracker:
         err_v = cy_det - self.cy
         f = self.focal_px[cam_name]
 
-        d_yaw = -math.atan2(err_u, f)
-        d_pitch = -math.atan2(err_v, f)
-        cue_d_yaw = -math.atan2(cx_det - u_gate, f)
-        cue_d_pitch = -math.atan2(cy_det - v_gate, f)
-        locked = math.hypot(err_u, err_v) <= cfg.OPTICAL_LOCK_PX_THRESH
-
         return OpticalResult(
             cam_name=cam_name,
-            locked=locked,
+            locked=(math.hypot(err_u, err_v) <= cfg.OPTICAL_LOCK_PX_THRESH),
             gate_visible=True,
             gate_uv=(gu, gv),
             det_uv=(int(round(cx_det)), int(round(cy_det))),
             bbox=bbox,
             err_px=(err_u, err_v),
-            d_yaw_rad=d_yaw,
-            d_pitch_rad=d_pitch,
-            cue_d_yaw_rad=cue_d_yaw,
-            cue_d_pitch_rad=cue_d_pitch,
+            d_yaw_rad=-math.atan2(err_u, f),
+            d_pitch_rad=-math.atan2(err_v, f),
+            cue_d_yaw_rad=-math.atan2(cx_det - u_gate, f),
+            cue_d_pitch_rad=-math.atan2(cy_det - v_gate, f),
             area_px=area,
+            conf=0.0,
+            source="CV",
         )
 
     def _draw_6x6_matrix(
@@ -243,13 +335,13 @@ class OpticalTracker:
         splash_text: Optional[str] = None,
         data: Optional[mujoco.MjData] = None,
         fpv_id: Optional[int] = None,
+        rl_id: Optional[int] = None,
         wind_comp_on: Optional[bool] = None,
     ) -> np.ndarray:
         img = frame_bgr.copy()
         cx, cy = int(self.cx), int(self.cy)
         cam_name = cfg.CAM_WING1 if pod_num == 1 else cfg.CAM_WING2
 
-        # MIL-SPEC stadiametric crosshair
         if reload_prog is not None:
             ret_col = (0, 190, 255)
         elif is_primary and fsm_state == FireControlState.FIRING:
@@ -272,6 +364,18 @@ class OpticalTracker:
             cv2.line(img, (cx - 3, cy + tick), (cx + 3, cy + tick), ret_col, 1)
         cv2.circle(img, (cx, cy), 1, ret_col, -1)
 
+        # Draw all non-primary YOLO26n detections in FOV
+        if opt.all_dets:
+            for d in opt.all_dets:
+                if opt.bbox is not None and d.bbox == opt.bbox:
+                    continue
+                dx, dy, dw, dh = d.bbox
+                cv2.rectangle(img, (dx, dy), (dx + dw, dy + dh), (180, 220, 60), 1)
+                cv2.putText(
+                    img, f"UAS {d.conf:.2f}", (dx, max(42, dy - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 220, 60), 1,
+                )
+
         if opt.gate_visible and opt.gate_uv is not None:
             gu, gv = opt.gate_uv
             _draw_brackets(img, gu - 18, gv - 18, gu + 18, gv + 18, (0, 200, 240), 1)
@@ -279,13 +383,24 @@ class OpticalTracker:
         if opt.bbox is not None and opt.det_uv is not None:
             bx, by, bw, bh = opt.bbox
             is_fpv_target = (track is not None and fpv_id is not None and track.track_id == fpv_id)
-            bcol = (210, 60, 255) if is_fpv_target else ((60, 255, 110) if is_primary else (0, 200, 240))
+            is_rl_target = (track is not None and rl_id is not None and track.track_id == rl_id)
+            if is_rl_target:
+                bcol = (40, 120, 255)
+            elif is_fpv_target:
+                bcol = (210, 60, 255)
+            else:
+                bcol = (60, 255, 110) if is_primary else (0, 200, 240)
             _draw_brackets(img, bx - 6, by - 6, bx + bw + 6, by + bh + 6, bcol, 2)
             if track is not None:
-                lbl = f"FPV-T{track.track_id}" if is_fpv_target else f"T{track.track_id}"
-                cv2.putText(img, lbl, (bx - 4, max(44, by - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, bcol, 1)
+                if is_rl_target:
+                    base_lbl = f"RL-BOSS"
+                elif is_fpv_target:
+                    base_lbl = f"FPV-T{track.track_id}"
+                else:
+                    base_lbl = f"T{track.track_id}"
+                lbl = f"UAS {opt.conf:.2f} [{base_lbl}]" if opt.source == "YOLO" and opt.conf > 0 else base_lbl
+                cv2.putText(img, lbl, (bx - 4, max(44, by - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, bcol, 1)
 
-        # Ballistic Lead Pipper (shown in AUTO, HOTL, and RWS MANUAL as gunner fire-control aid)
         if is_primary and solution is not None and solution.valid and data is not None:
             aim_proj = self.project_point(data, cam_name, solution.aim_pos)
             if aim_proj is not None:
@@ -301,7 +416,6 @@ class OpticalTracker:
         if tubes is not None:
             self._draw_6x6_matrix(img, tubes, last_fired, sim_time, reload_prog)
 
-        # Reload progress bar
         if reload_prog is not None:
             bw_bar = 180
             bx0 = cx - bw_bar // 2
@@ -310,34 +424,21 @@ class OpticalTracker:
             cv2.rectangle(img, (bx0, by0), (bx0 + int(bw_bar * reload_prog), by0 + 16), (0, 195, 255), -1)
             cv2.rectangle(img, (bx0 - 2, by0 - 2), (bx0 + bw_bar + 2, by0 + 18), (0, 220, 255), 1)
             cv2.putText(
-                img,
-                f"RELOADING {int(reload_prog * 100):3d}%",
-                (bx0 + 30, by0 + 13),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.42,
-                (255, 255, 255),
-                1,
+                img, f"RELOADING {int(reload_prog * 100):3d}%",
+                (bx0 + 30, by0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1,
             )
 
-        # HOTL Operator Authorization Prompt (flashing amber banner)
         if is_primary and fsm_state == FireControlState.AUTH_REQ:
             blink = (int(sim_time * 5.0) % 2) == 0
             bg_c = (15, 110, 190) if blink else (15, 65, 110)
-            bd_c = (40, 220, 255)
             cv2.rectangle(img, (cx - 142, 38), (cx + 142, 68), bg_c, -1)
-            cv2.rectangle(img, (cx - 142, 38), (cx + 142, 68), bd_c, 2)
+            cv2.rectangle(img, (cx - 142, 38), (cx + 142, 68), (40, 220, 255), 2)
             tid_s = f"T{track.track_id}" if track is not None else "TGT"
             cv2.putText(
-                img,
-                f"AUTH REQ ({tid_s}) - PRESS [ENTER]",
-                (cx - 130, 58),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.44,
-                (255, 255, 255),
-                1,
+                img, f"AUTH REQ ({tid_s}) - PRESS [ENTER]",
+                (cx - 130, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1,
             )
 
-        # Status badge
         if reload_prog is not None:
             mode_txt, mode_col = "RELOADING", (0, 200, 255)
         elif not is_primary:
@@ -366,9 +467,10 @@ class OpticalTracker:
         cv2.addWeighted(overlay, 0.72, img, 0.28, 0, img)
 
         ammo_str = f" {ammo:02d}/{cfg.POD_MAG_CAPACITY}" if ammo is not None else ""
-        pod_label = f"W{pod_num} {'PRI' if is_primary else 'SEC'} |{ammo_str}"
-        cv2.putText(img, pod_label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 238, 235), 1)
-        cv2.putText(img, mode_txt, (self.w - 132, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, mode_col, 2)
+        src_tag = " [YOLO]" if (is_primary and opt.source == "YOLO") else ""
+        pod_label = f"W{pod_num} {'PRI' if is_primary else 'SEC'} |{ammo_str}{src_tag}"
+        cv2.putText(img, pod_label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 238, 235), 1)
+        cv2.putText(img, mode_txt, (self.w - 130, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.47, mode_col, 2)
 
         pitch_deg = math.degrees(turret.p1_rad if pod_num == 1 else turret.p2_rad)
         elev_deg = pitch_deg + math.degrees(
@@ -412,6 +514,7 @@ class OpticalTracker:
         wind_vec: Optional[np.ndarray] = None,
         wind_comp_on: Optional[bool] = None,
         fpv_id: Optional[int] = None,
+        rl_id: Optional[int] = None,
         click_ripples: Optional[List[Tuple[float, float, float]]] = None,
     ) -> np.ndarray:
         panel = np.full((size, size, 3), (10, 16, 14), dtype=np.uint8)
@@ -432,23 +535,19 @@ class OpticalTracker:
         cv2.line(panel, (c, 16), (c, size - 16), (22, 46, 36), 1)
         cv2.line(panel, (16, c), (size - 16, c), (22, 46, 36), 1)
 
-        # Rotating 360 deg search radar sweep arm
         sweep_ang = (sim_time * 3.8) % (2.0 * math.pi)
         sx = int(c + max_r_px * math.cos(sweep_ang))
         sy = int(c - max_r_px * math.sin(sweep_ang))
         cv2.line(panel, (c, c), (sx, sy), (45, 195, 100), 1)
 
-        # Click-to-spawn expanding ripple indicators
         if click_ripples:
             for rx, ry, t_click in click_ripples:
                 u = (sim_time - t_click) / 0.65
                 if 0.0 <= u <= 1.0:
                     px = int(c + rx * scale)
                     py = int(c - ry * scale)
-                    rad = int(4 + 18 * u)
-                    cv2.circle(panel, (px, py), rad, (80, 220, 255), 1)
+                    cv2.circle(panel, (px, py), int(4 + 18 * u), (80, 220, 255), 1)
 
-        # Active pod boresight & FOV cone
         active_az = turret.yaw_rad if turret.active_pod == 1 else (turret.yaw_rad + math.pi)
         half_fov = math.radians(cfg.OPTICAL_FOV_DEG * 0.5)
         for ang, col, thick in (
@@ -460,7 +559,6 @@ class OpticalTracker:
             ey = int(c - max_r_px * math.sin(ang))
             cv2.line(panel, (c, c), (ex, ey), col, thick)
 
-        # Airborne tracers
         if projectile_positions:
             for p in projectile_positions:
                 px = int(c + float(p[0]) * scale)
@@ -468,14 +566,21 @@ class OpticalTracker:
                 if 0 <= px < size and 0 <= py < size:
                     cv2.circle(panel, (px, py), 2, (40, 220, 255), -1)
 
-        # Kalman tracks + velocity vectors
         for tr in tracks:
             px = int(c + float(tr.pos[0]) * scale)
             py = int(c - float(tr.pos[1]) * scale)
             is_pri = (tr.track_id == primary_id)
             is_fpv = (fpv_id is not None and tr.track_id == fpv_id)
+            is_rl = (rl_id is not None and tr.track_id == rl_id)
 
-            if is_fpv:
+            if is_rl:
+                col = (40, 110, 255)
+                pts = np.array([[px, py - 7], [px + 6, py + 5], [px - 6, py + 5]], dtype=np.int32)
+                cv2.fillPoly(panel, [pts], col)
+                if is_pri:
+                    cv2.circle(panel, (px, py), 9, (60, 255, 100), 1)
+                tag = "RL-AI"
+            elif is_fpv:
                 col = (210, 65, 255)
                 pts = np.array([[px, py - 6], [px + 6, py], [px, py + 6], [px - 6, py]], dtype=np.int32)
                 cv2.fillPoly(panel, [pts], col)
@@ -492,7 +597,6 @@ class OpticalTracker:
             cv2.line(panel, (px, py), (vx_end, vy_end), col, 1)
             cv2.putText(panel, tag, (px + 7, py - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1)
 
-        # Live Wind Vector Compass (bottom-right inside PPI)
         if wind_vec is not None:
             wspd = math.hypot(float(wind_vec[0]), float(wind_vec[1]))
             wc_x, wc_y = size - 36, size - 44
@@ -517,11 +621,7 @@ class OpticalTracker:
             cv2.putText(
                 panel,
                 f"KILLS:{kills or 0}  RDS:{shots_fired or 0}  BRCH:{breaches or 0}",
-                (8, size - 9),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
-                (170, 225, 195),
-                1,
+                (8, size - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (170, 225, 195), 1,
             )
         return panel
 
@@ -534,8 +634,9 @@ class OpticalTracker:
         spawn_type: str,
         fpv_active: bool,
         auto_waves: bool,
+        vision_label: str = "CV-BLOB",
+        rl_active: bool = False,
     ) -> np.ndarray:
-        """Top MIL-SPEC Command & Control status bar."""
         bar = np.full((38, total_width, 3), (12, 16, 20), dtype=np.uint8)
         cv2.line(bar, (0, 37), (total_width, 37), (45, 85, 70), 1)
 
@@ -545,47 +646,47 @@ class OpticalTracker:
             EngagementDoctrine.RWS: (80, 240, 255),
         }
         dcol = doc_colors.get(doctrine, (220, 220, 220))
-        cv2.putText(bar, f"DOCTRINE: {doctrine.value}", (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.54, dcol, 2)
+        cv2.putText(bar, f"DOC:{doctrine.value}", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, dcol, 2)
 
-        comp_txt = "COMP:ON" if wind_comp_on else "COMP:OFF"
+        vcol = (80, 255, 150) if "YOLO" in vision_label else (170, 195, 205)
+        cv2.putText(bar, f"| OPT:{vision_label}", (220, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, vcol, 1)
+
+        comp_txt = "W-COMP:ON" if wind_comp_on else "W-COMP:OFF"
         comp_col = (70, 245, 160) if wind_comp_on else (60, 85, 255)
-        cv2.putText(bar, f"| WIND: {wind_label}", (285, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (185, 220, 235), 1)
-        cv2.putText(bar, comp_txt, (565, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, comp_col, 2)
+        cv2.putText(bar, f"| {wind_label}", (450, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (185, 220, 235), 1)
+        cv2.putText(bar, comp_txt, (665, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, comp_col, 2)
 
         cv2.putText(
-            bar,
-            f"| PPI LMB:{spawn_type}  WAVES:{'ON' if auto_waves else 'PAUSE'}",
-            (665, 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.46,
-            (190, 215, 200),
-            1,
+            bar, f"| LMB:{spawn_type} WV:{'ON' if auto_waves else 'OFF'}",
+            (775, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (185, 210, 195), 1,
         )
 
-        fpv_txt = "FPV PILOT: LIVE" if fpv_active else "FPV: [P] LAUNCH"
-        fpv_col = (210, 80, 255) if fpv_active else (140, 155, 160)
-        cv2.putText(bar, fpv_txt, (total_width - 175, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, fpv_col, 2)
+        if rl_active:
+            cv2.putText(bar, "RL-BOSS:LIVE", (total_width - 135, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (50, 125, 255), 2)
+        elif fpv_active:
+            cv2.putText(bar, "FPV:LIVE", (total_width - 115, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (210, 80, 255), 2)
+        else:
+            cv2.putText(bar, "[X]RL [P]FPV", (total_width - 130, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (145, 165, 170), 1)
         return bar
 
     @staticmethod
     def draw_c2_footer(total_width: int, doctrine: EngagementDoctrine, fpv_active: bool) -> np.ndarray:
-        """Bottom compact keybind legend."""
         bar = np.full((26, total_width, 3), (10, 13, 16), dtype=np.uint8)
         cv2.line(bar, (0, 0), (total_width, 0), (35, 65, 55), 1)
         if fpv_active:
             txt = (
-                "FPV: [WASD] Fly  [ARROWS] Alt/Yaw  [SHIFT] Boost  [P] Respawn  [O] Exit FPV  |  "
-                "[1/2/3] Doctrine  [ENTER] HOTL Auth  [K] WindComp  [B/[/]] Wind  [C] Clear AI"
+                "FPV: [WASD] Fly  [ARROWS] Alt/Yaw  [SHIFT] Boost  [P] Respawn  [O] Exit  |  "
+                "[Y] YOLO/CV  [X] RL-Boss  [1/2/3] Doc  [K] WindComp  [C] Clear"
             )
         elif doctrine == EngagementDoctrine.RWS:
             txt = (
                 "RWS: [ARROWS] Slew  [SHIFT] Fast  [SPACE] Fire  [TAB] Swap Pod  |  "
-                "[1/2/3] Doctrine  [K] WindComp  [B/[/]] Wind  [P] Fly FPV  [LMB/RMB PPI] Spawn/Lock"
+                "[Y] YOLO/CV  [X] RL-Boss  [1/2/3] Doc  [K] WindComp  [LMB/RMB PPI] Spawn/Lock"
             )
         else:
             txt = (
-                "[1] AUTO  [2] HOTL ([ENTER] Auth)  [3] RWS  |  [P] Red-Team FPV  [K] WindComp  [B/[/]] Wind  "
-                "[LMB PPI] Spawn ([T] Type)  [RMB PPI] Lock  [R] Reload  [G] Waves  [C] Clear"
+                "[1]AUTO [2]HOTL([ENTER]) [3]RWS | [Y]YOLO/CV [X]RL-Boss [P]FPV | "
+                "[K]WindComp [B/[/]]Wind | [LMB/RMB PPI]Spawn([T])/Lock [R]Reload [C]Clear"
             )
         cv2.putText(bar, txt, (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (165, 195, 185), 1)
         return bar
@@ -599,19 +700,16 @@ class OpticalTracker:
         sim_time: float,
         out_size: Tuple[int, int] = (520, 390),
     ) -> np.ndarray:
-        """Red-Team FPV Drone Cockpit HUD with live Radar Warning Receiver (RWR)."""
         img = cv2.resize(frame_bgr, out_size, interpolation=cv2.INTER_LINEAR)
         h, w = img.shape[:2]
         cx, cy = w // 2, h // 2
 
-        # Center FPV boresight chevron
         col_main = (230, 130, 255) if telem.active else (120, 120, 130)
         cv2.line(img, (cx - 22, cy), (cx - 8, cy), col_main, 1)
         cv2.line(img, (cx + 8, cy), (cx + 22, cy), col_main, 1)
         cv2.line(img, (cx, cy - 16), (cx, cy - 6), col_main, 1)
         cv2.circle(img, (cx, cy), 2, col_main, -1)
 
-        # RWR warning border + top strip
         rwr_styles = {
             "CLEAR": ("RWR: CLEAR", (70, 235, 110), None),
             "TRACKED": ("RWR: RADAR TRACKED", (0, 220, 255), None),
@@ -631,28 +729,17 @@ class OpticalTracker:
         cv2.putText(img, "RED-TEAM FPV [T5]", (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (220, 110, 255), 2)
         cv2.putText(img, rwr_txt, (w - 220, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.52, rwr_col, 2)
 
-        # Flight telemetry tapes
         boost_tag = " [BOOST]" if telem.boosting else ""
         cv2.putText(
-            img,
-            f"SPD:{telem.speed_mps:4.1f}m/s{boost_tag}",
-            (10, h - 12),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.46,
-            (80, 240, 255) if telem.boosting else (210, 230, 220),
-            1,
+            img, f"SPD:{telem.speed_mps:4.1f}m/s{boost_tag}",
+            (10, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.46,
+            (80, 240, 255) if telem.boosting else (210, 230, 220), 1,
         )
         cv2.putText(
-            img,
-            f"ALT:{telem.alt_m:3.1f}m  RNG:{telem.dist_to_turret_m:4.1f}m  HDG:{telem.heading_deg:03.0f}d",
-            (w - 295, h - 12),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.44,
-            (210, 230, 220),
-            1,
+            img, f"ALT:{telem.alt_m:3.1f}m  RNG:{telem.dist_to_turret_m:4.1f}m  HDG:{telem.heading_deg:03.0f}d",
+            (w - 295, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (210, 230, 220), 1,
         )
 
-        # Objective / status overlay
         if telem.neutralized:
             tint = img.copy()
             cv2.rectangle(tint, (0, 34), (w, h - 34), (20, 15, 95), -1)

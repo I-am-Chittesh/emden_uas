@@ -1,19 +1,19 @@
+import os
 import sys
 import math
-from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+
+SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
 
 import numpy as np
 import mujoco
 import gymnasium as gym
 from gymnasium import spaces
 
-SRC_DIR = str(Path(__file__).resolve().parents[1])
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
-
 import worldconfig as cfg
-from sim_world.swarm import DroneSwarm, DroneState, FlightPattern
+from sim_world.swarm import DroneSwarm
 from sim_world.projectiles import ProjectileManager
 from sim_world.wind import WindField
 from percept.radars import SearchRadar
@@ -32,10 +32,7 @@ def build_red_observation(
     active_proj_velocities: list,
     ammo_frac: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Builds the rotationally-invariant 18-D observation in the drone's radial/tangential/up frame.
-    Returns (obs_18, e_radial, e_tangential).
-    """
+    """Builds rotationally-invariant 18-D observation in the drone's radial/tangential/up frame."""
     rx, ry = float(drone_pos[0]), float(drone_pos[1])
     r_horiz = math.hypot(rx, ry)
     if r_horiz > 1e-5:
@@ -59,7 +56,6 @@ def build_red_observation(
     w_r = float(np.dot(wind_vec, e_r))
     w_t = float(np.dot(wind_vec, e_t))
 
-    # Closest airborne projectile threatening the drone
     has_inc = 0.0
     pr_r, pr_t, pr_z, p_close = 0.0, 0.0, 0.0, 0.0
     best_dist = 18.0
@@ -120,10 +116,7 @@ def action_to_world_velocity(
 
 
 class EmdenRedTeamEnv(gym.Env):
-    """
-    Fast headless physics-only C-UAS environment for training an Adversarial PPO Red-Team Drone
-    to break Emden's 3D Kalman Filter + RK2 crosswind solver and breach the < 2.0m perimeter.
-    """
+    """Fast headless physics-only C-UAS Gymnasium env for PPO Red-Team evasion training."""
 
     metadata = {"render_modes": []}
 
@@ -152,6 +145,7 @@ class EmdenRedTeamEnv(gym.Env):
         self.drone_id = cfg.FPV_DRONE_ID
         self.step_count = 0
         self.prev_dist = 16.0
+        self.min_dist = 16.0
         self.prev_action = np.zeros(3, dtype=np.float64)
         self.prev_vt = 0.0
         self._last_er = np.array([1.0, 0.0, 0.0], dtype=np.float64)
@@ -182,14 +176,12 @@ class EmdenRedTeamEnv(gym.Env):
         return obs
 
     def _optical_line_of_sight_fast(self, pod: int, target_pos: np.ndarray) -> bool:
-        """Fast geometric FOV check matching Stage-2 narrow-FOV optical confirmation without rendering."""
         m_pos, m_fwd = self.controller.get_muzzle_pose(pod)
         rel = target_pos - m_pos
         d = float(np.linalg.norm(rel))
         if d < 0.8 or d > cfg.MAX_INTERCEPT_RANGE_M:
             return False
         cos_ang = float(np.dot(m_fwd, rel / d))
-        # Narrow 35 deg FOV cone (half-angle 17.5 deg -> cos ~ 0.9537)
         return cos_ang >= 0.954
 
     def reset(
@@ -209,7 +201,6 @@ class EmdenRedTeamEnv(gym.Env):
         self.controller.reset()
         self.fsm.reset()
 
-        # Randomize starting turret azimuth & wind field every episode
         self.data.qpos[self.controller.q_yaw] = float(self.rng.uniform(-math.pi, math.pi))
         self.wind.bearing_rad = float(self.rng.uniform(0.0, 2.0 * math.pi))
         if self.curriculum_stage == 0:
@@ -225,6 +216,7 @@ class EmdenRedTeamEnv(gym.Env):
 
         self.step_count = 0
         self.prev_dist = start_r
+        self.min_dist = start_r
         self.prev_action = np.zeros(3, dtype=np.float64)
         self.prev_vt = 0.0
         mujoco.mj_forward(self.model, self.data)
@@ -236,7 +228,6 @@ class EmdenRedTeamEnv(gym.Env):
         a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
         v_cmd = action_to_world_velocity(a, self._last_er, self._last_et)
 
-        # Feed world velocity directly into drone_5's flight controller
         self.swarm.fpv_cmd_vel = v_cmd
         self.swarm.fpv_boosting = bool(float(np.linalg.norm(v_cmd[:2])) > 10.0)
         slot = self.swarm.slots[self.drone_id]
@@ -246,12 +237,7 @@ class EmdenRedTeamEnv(gym.Env):
         breached = False
         killed = False
         shots_at_me = 0
-
-        # Stage 0 curriculum uses slightly slower fire rate so attacker learns breach path first
-        if self.curriculum_stage == 0:
-            self.proj_mgr.min_fire_interval = 1.0 / 4.5
-        else:
-            self.proj_mgr.min_fire_interval = 1.0 / cfg.FIRE_RATE_HZ
+        self.proj_mgr.min_fire_interval = (1.0 / 4.5) if self.curriculum_stage == 0 else (1.0 / cfg.FIRE_RATE_HZ)
 
         for _ in range(cfg.RL_CONTROL_SUBSTEPS):
             sim_t = float(self.data.time)
@@ -321,23 +307,27 @@ class EmdenRedTeamEnv(gym.Env):
         obs = self._get_obs()
         d_pos = self.data.qpos[slot.qpos_adr : slot.qpos_adr + 3]
         d_vel = self.data.qvel[slot.qvel_adr : slot.qvel_adr + 3]
-        curr_dist = math.hypot(float(d_pos[0]), float(d_pos[1]))
 
-        # Reward shaping: progress toward breach + KF-breaking lateral acceleration - getting shot
+        # Avoid reading standby teleport distance (120m) when a breach occurs
+        if breached:
+            curr_dist = cfg.DEFENSE_PERIMETER_M
+        else:
+            curr_dist = math.hypot(float(d_pos[0]), float(d_pos[1]))
+        self.min_dist = min(self.min_dist, curr_dist)
+
         progress = self.prev_dist - curr_dist
         vt_now = float(np.dot(d_vel, self._last_et))
-        lateral_jink = abs(vt_now - self.prev_vt)  # high lateral jerk breaks constant-velocity KF!
+        lateral_jink = abs(vt_now - self.prev_vt)
         aim_threat = float(obs[8])
 
         reward = (
-            2.2 * progress
+            2.4 * progress
             + 0.08 * min(lateral_jink, 4.0) * max(0.0, aim_threat)
-            - 0.06  # time penalty prevents cowardly loitering far away
-            - 0.02 * float(np.sum((a - self.prev_action) ** 2))  # mild smoothness
+            - 0.06
+            - 0.02 * float(np.sum((a - self.prev_action) ** 2))
         )
 
-        # Penalize stalling near outer geofence
-        if curr_dist > cfg.ARENA_RADIUS_M - 1.0:
+        if (not breached) and curr_dist > (cfg.ARENA_RADIUS_M - 1.0):
             reward -= 0.4
 
         terminated = False
@@ -345,7 +335,7 @@ class EmdenRedTeamEnv(gym.Env):
         info: Dict[str, Any] = {
             "breached": breached,
             "killed": killed,
-            "min_dist": curr_dist,
+            "min_dist": self.min_dist,
             "shots_dodged": shots_at_me,
         }
 
@@ -356,7 +346,7 @@ class EmdenRedTeamEnv(gym.Env):
             reward -= 100.0
             terminated = True
         elif self.step_count >= self.max_steps:
-            reward -= 15.0  # timeout without breaching
+            reward -= 15.0
             truncated = True
 
         self.prev_dist = curr_dist
