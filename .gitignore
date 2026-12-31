@@ -1,3 +1,5 @@
 emden/
 __pycache__/
 *.py[cod]
+datasets/
+trainingmodels/
