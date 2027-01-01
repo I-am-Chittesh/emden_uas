@@ -49,7 +49,7 @@ def _draw_brackets(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, col: Tup
 
 
 class OpticalTracker:
-    """Stage 2 optical tracker (YOLO26n ONNX + OpenCV Blob) + MIL-SPEC C2 HUD & PPI Scope."""
+    """Stage 2 optical tracker (Wing YOLO26n/CV + Overhead Zenith EO Dome) + MIL-SPEC C2 HUD."""
 
     def __init__(
         self,
@@ -68,6 +68,10 @@ class OpticalTracker:
             cfg.CAM_WING1: model.camera(cfg.CAM_WING1).id,
             cfg.CAM_WING2: model.camera(cfg.CAM_WING2).id,
         }
+        zid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cfg.CAM_ZENITH)
+        if zid >= 0:
+            self.cam_ids[cfg.CAM_ZENITH] = int(zid)
+
         self.focal_px = {
             name: (height * 0.5) / math.tan(math.radians(float(model.cam_fovy[cid]) * 0.5))
             for name, cid in self.cam_ids.items()
@@ -93,7 +97,11 @@ class OpticalTracker:
         data: mujoco.MjData,
         cam_name: str,
         world_pos: np.ndarray,
+        img_w: Optional[int] = None,
+        img_h: Optional[int] = None,
     ) -> Optional[Tuple[float, float, float]]:
+        if cam_name not in self.cam_ids:
+            return None
         cid = self.cam_ids[cam_name]
         cam_pos = data.cam_xpos[cid]
         cam_R = data.cam_xmat[cid].reshape(3, 3)
@@ -103,9 +111,11 @@ class OpticalTracker:
         if depth <= 0.35:
             return None
 
-        f = self.focal_px[cam_name]
-        u = self.cx + f * (float(p_cam[0]) / depth)
-        v = self.cy - f * (float(p_cam[1]) / depth)
+        w = self.w if img_w is None else img_w
+        h = self.h if img_h is None else img_h
+        f = (h * 0.5) / math.tan(math.radians(float(self.model.cam_fovy[cid]) * 0.5))
+        u = (w * 0.5) + f * (float(p_cam[0]) / depth)
+        v = (h * 0.5) - f * (float(p_cam[1]) / depth)
         return u, v, depth
 
     def _track_with_yolo(
@@ -318,6 +328,101 @@ class OpticalTracker:
                     col = (38, 44, 48)
                 cv2.rectangle(img, (x, y), (x + cell, y + cell), col, -1)
 
+    def draw_zenith_hud(
+        self,
+        frame_bgr: np.ndarray,
+        data: mujoco.MjData,
+        tracks: List[TrackEstimate],
+        aps_ammo: int,
+        aps_target_id: Optional[int],
+        aps_firing: bool,
+        sim_time: float,
+        size: int = 270,
+        emden_hp: int = cfg.EMDEN_MAX_HP,
+    ) -> np.ndarray:
+        """Overhead 110 deg Zenith EO Dome view with 30/60 deg elevation rings & Roof APS status."""
+        # Center-crop 4:3 frame into square dome view and resize cleanly
+        fh, fw = frame_bgr.shape[:2]
+        if fw > fh:
+            x0 = (fw - fh) // 2
+            sq = frame_bgr[:, x0 : x0 + fh]
+        else:
+            sq = frame_bgr
+        img = cv2.resize(sq, (size, size), interpolation=cv2.INTER_LINEAR)
+        c = size // 2
+
+        # Subtle hemispherical dome aperture vignette + 30 deg / 60 deg elevation rings
+        cv2.circle(img, (c, c), c - 14, (45, 95, 80), 1)
+        cv2.circle(img, (c, c), int((c - 14) * 0.56), (40, 75, 115), 1)  # ~60 deg inner top-attack ring
+        cv2.line(img, (c - 14, c), (c + 14, c), (70, 200, 170), 1)
+        cv2.line(img, (c, c - 14), (c, c + 14), (70, 200, 170), 1)
+
+        if emden_hp <= 0:
+            tint = img.copy()
+            cv2.rectangle(tint, (0, 0), (size, size), (18, 12, 75), -1)
+            cv2.addWeighted(tint, 0.55, img, 0.45, 0, img)
+
+        top_threats = 0
+        for tr in tracks:
+            rel = tr.pos - cfg.APS_ORIGIN
+            elev_deg = math.degrees(math.atan2(float(rel[2]), max(math.hypot(float(rel[0]), float(rel[1])), 1e-4)))
+            if elev_deg < 20.0:
+                continue
+            proj = self.project_point(data, cfg.CAM_ZENITH, tr.pos, img_w=size, img_h=size)
+            if proj is None:
+                continue
+            u, v, _ = proj
+            if not (8 <= u < size - 8 and 26 <= v < size - 24):
+                continue
+
+            is_aps_tgt = (aps_target_id is not None and tr.track_id == aps_target_id)
+            in_cone = (elev_deg >= cfg.APS_MIN_ELEV_DEG and tr.range_m <= cfg.APS_MAX_RANGE_M)
+            if in_cone:
+                top_threats += 1
+
+            col = (45, 65, 255) if is_aps_tgt else ((0, 190, 255) if in_cone else (70, 235, 130))
+            iu, iv = int(round(u)), int(round(v))
+            _draw_brackets(img, iu - 14, iv - 14, iu + 14, iv + 14, col, 2 if is_aps_tgt else 1)
+            cv2.putText(
+                img,
+                f"T{tr.track_id} {elev_deg:.0f}d",
+                (max(4, iu - 18), max(38, iv - 17)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                col,
+                1,
+            )
+
+        if aps_firing and (int(sim_time * 12.0) % 2 == 0):
+            cv2.rectangle(img, (2, 2), (size - 3, size - 3), (45, 85, 255), 3)
+
+        overlay = img.copy()
+        cv2.rectangle(overlay, (0, 0), (size, 24), (10, 14, 18), -1)
+        cv2.rectangle(overlay, (0, size - 22), (size, size), (10, 14, 18), -1)
+        cv2.addWeighted(overlay, 0.75, img, 0.25, 0, img)
+
+        if emden_hp <= 0:
+            st_txt, st_col = "OFFLINE", (60, 75, 255)
+        elif aps_firing:
+            st_txt, st_col = "APS FIRE", (45, 75, 255)
+        elif top_threats > 0:
+            st_txt, st_col = "TOP-ATK!", (0, 195, 255)
+        else:
+            st_txt, st_col = "CLEAR", (70, 235, 120)
+
+        cv2.putText(img, "ZENITH DOME", (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 235, 225), 1)
+        cv2.putText(img, st_txt, (size - 82, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, st_col, 2)
+        cv2.putText(
+            img,
+            f"ROOF APS: {aps_ammo}/{cfg.APS_MAG_CAPACITY}  (EL>28d)",
+            (6, size - 7),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.36,
+            (180, 225, 210),
+            1,
+        )
+        return img
+
     def draw_pod_hud(
         self,
         frame_bgr: np.ndarray,
@@ -456,11 +561,6 @@ class OpticalTracker:
             tid_s = f"T{track.track_id}" if track is not None else "TGT"
             cv2.putText(img, f"AUTH REQ ({tid_s}) - PRESS [ENTER]", (cx - 130, 58),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1)
-        elif is_primary and fsm_state == FireControlState.AMBUSH_SWAP:
-            cv2.rectangle(img, (cx - 120, 38), (cx + 120, 66), (110, 65, 15), -1)
-            cv2.rectangle(img, (cx - 120, 38), (cx + 120, 66), (255, 195, 50), 1)
-            cv2.putText(img, "FRONT AMBUSH POD SWAP", (cx - 104, 57),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 245, 210), 1)
 
         if emden_hp <= 0:
             mode_txt, mode_col = "OFFLINE", (60, 75, 255)
@@ -531,15 +631,13 @@ class OpticalTracker:
 
         cv2.putText(img, footer, (8, self.h - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (195, 230, 210), 1)
 
-        if is_primary and splash_text and emden_hp > 0 and fsm_state not in (
-            FireControlState.AUTH_REQ, FireControlState.AMBUSH_SWAP
-        ):
+        if is_primary and splash_text and emden_hp > 0 and fsm_state != FireControlState.AUTH_REQ:
             is_hit_alert = splash_text.startswith("IMPACT")
             bg_s = (20, 25, 165) if is_hit_alert else (18, 125, 35)
             bd_s = (80, 95, 255) if is_hit_alert else (100, 255, 130)
             cv2.rectangle(img, (cx - 125, 38), (cx + 125, 66), bg_s, -1)
             cv2.rectangle(img, (cx - 125, 38), (cx + 125, 66), bd_s, 1)
-            cv2.putText(img, splash_text, (cx - 114, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 2)
+            cv2.putText(img, splash_text, (cx - 114, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 2)
 
         return img
 
@@ -548,7 +646,7 @@ class OpticalTracker:
         tracks: List[TrackEstimate],
         primary_id: Optional[int],
         turret: TurretState,
-        size: int = 315,
+        size: int = 270,
         sim_time: float = 0.0,
         wave_num: Optional[int] = None,
         kills: Optional[int] = None,
@@ -564,21 +662,21 @@ class OpticalTracker:
     ) -> np.ndarray:
         panel = np.full((size, size, 3), (10, 16, 14), dtype=np.uint8)
         c = size // 2
-        max_r_px = (size // 2) - 22
+        max_r_px = (size // 2) - 20
         scale = max_r_px / cfg.ARENA_RADIUS_M
 
         for ring_m in (5, 10, 15, 20):
             r_px = int(ring_m * scale)
             cv2.circle(panel, (c, c), r_px, (28, 62, 46), 1)
             if ring_m in (10, 20):
-                cv2.putText(panel, f"{ring_m}m", (c + 3, c - r_px + 11),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.34, (65, 135, 95), 1)
+                cv2.putText(panel, f"{ring_m}m", (c + 3, c - r_px + 10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.32, (65, 135, 95), 1)
 
         perim_px = max(4, int(cfg.DEFENSE_PERIMETER_M * scale))
         cv2.circle(panel, (c, c), perim_px, (45, 55, 185), 1)
 
-        cv2.line(panel, (c, 16), (c, size - 16), (22, 46, 36), 1)
-        cv2.line(panel, (16, c), (size - 16, c), (22, 46, 36), 1)
+        cv2.line(panel, (c, 14), (c, size - 14), (22, 46, 36), 1)
+        cv2.line(panel, (14, c), (size - 14, c), (22, 46, 36), 1)
 
         sweep_ang = (sim_time * 3.8) % (2.0 * math.pi)
         sx = int(c + max_r_px * math.cos(sweep_ang))
@@ -591,13 +689,13 @@ class OpticalTracker:
                 if 0.0 <= u <= 1.0:
                     px = int(c + rx * scale)
                     py = int(c - ry * scale)
-                    cv2.circle(panel, (px, py), int(4 + 18 * u), (80, 220, 255), 1)
+                    cv2.circle(panel, (px, py), int(4 + 16 * u), (80, 220, 255), 1)
 
         active_az = turret.yaw_rad if turret.active_pod == 1 else (turret.yaw_rad + math.pi)
         rear_az = active_az + math.pi
         half_fov = math.radians(cfg.OPTICAL_FOV_DEG * 0.5)
         for ang, col, thick in (
-            (active_az, (255, 195, 50) if turret.ambush_active else (60, 255, 130), 2),
+            (active_az, (60, 255, 130), 2),
             (active_az - half_fov, (25, 120, 65), 1),
             (active_az + half_fov, (25, 120, 65), 1),
             (rear_az, (45, 125, 145), 1),
@@ -622,55 +720,55 @@ class OpticalTracker:
 
             if is_rl:
                 col = (40, 115, 255)
-                pts = np.array([[px, py - 7], [px + 6, py + 5], [px - 6, py + 5]], dtype=np.int32)
-                cv2.fillPoly(panel, [pts], col)
-                if is_pri:
-                    cv2.circle(panel, (px, py), 10, (60, 255, 100), 1)
-                tag = "RL"
-            elif is_fpv:
-                col = (210, 65, 255)
-                pts = np.array([[px, py - 6], [px + 6, py], [px, py + 6], [px - 6, py]], dtype=np.int32)
+                pts = np.array([[px, py - 6], [px + 5, py + 5], [px - 5, py + 5]], dtype=np.int32)
                 cv2.fillPoly(panel, [pts], col)
                 if is_pri:
                     cv2.circle(panel, (px, py), 9, (60, 255, 100), 1)
+                tag = "RL"
+            elif is_fpv:
+                col = (210, 65, 255)
+                pts = np.array([[px, py - 5], [px + 5, py], [px, py + 5], [px - 5, py]], dtype=np.int32)
+                cv2.fillPoly(panel, [pts], col)
+                if is_pri:
+                    cv2.circle(panel, (px, py), 8, (60, 255, 100), 1)
                 tag = "FPV"
             else:
                 col = (50, 255, 90) if is_pri else (0, 200, 255)
-                cv2.circle(panel, (px, py), 5 if is_pri else 4, col, -1)
+                cv2.circle(panel, (px, py), 4 if is_pri else 3, col, -1)
                 tag = f"T{tr.track_id}"
 
             vx_end = int(px + float(tr.vel[0]) * 0.9 * scale)
             vy_end = int(py - float(tr.vel[1]) * 0.9 * scale)
             cv2.line(panel, (px, py), (vx_end, vy_end), col, 1)
-            cv2.putText(panel, tag, (px + 7, py - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1)
+            cv2.putText(panel, tag, (px + 6, py - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1)
 
         if wind_vec is not None:
             wspd = math.hypot(float(wind_vec[0]), float(wind_vec[1]))
-            wc_x, wc_y = size - 36, size - 44
-            cv2.circle(panel, (wc_x, wc_y), 18, (40, 75, 85), 1)
+            wc_x, wc_y = size - 32, size - 40
+            cv2.circle(panel, (wc_x, wc_y), 15, (40, 75, 85), 1)
             wcol = (80, 240, 255) if (wind_comp_on is not False) else (60, 90, 255)
             if wspd > 0.3:
                 ang = math.atan2(float(wind_vec[1]), float(wind_vec[0]))
-                L = min(16.0, 5.0 + 0.45 * wspd)
+                L = min(14.0, 4.0 + 0.4 * wspd)
                 p_from = (int(wc_x - 0.5 * L * math.cos(ang)), int(wc_y + 0.5 * L * math.sin(ang)))
                 p_to = (int(wc_x + 0.7 * L * math.cos(ang)), int(wc_y - 0.7 * L * math.sin(ang)))
                 cv2.arrowedLine(panel, p_from, p_to, wcol, 2, tipLength=0.38)
-            cv2.putText(panel, f"{wspd:2.0f}m/s", (wc_x - 18, wc_y + 28),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.33, wcol, 1)
+            cv2.putText(panel, f"{wspd:2.0f}m/s", (wc_x - 16, wc_y + 24),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.30, wcol, 1)
 
-        cv2.circle(panel, (c, c), 4, (240, 245, 245), -1)
+        cv2.circle(panel, (c, c), 3, (240, 245, 245), -1)
 
         if wave_num is not None:
             w_txt = "WPN:FREE" if weapons_free else "WPN:HOLD"
             w_col = (70, 255, 115) if weapons_free else (70, 185, 255)
-            cv2.putText(panel, f"WAVE {wave_num}", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (140, 235, 170), 1)
-            cv2.putText(panel, w_txt, (size - 90, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.42, w_col, 1)
+            cv2.putText(panel, f"WAVE {wave_num}", (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (140, 235, 170), 1)
+            cv2.putText(panel, w_txt, (size - 82, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.38, w_col, 1)
             cv2.putText(
                 panel,
-                f"KILLS:{kills or 0}  RDS:{shots_fired or 0}  HITS:{breaches or 0}",
-                (8, size - 9),
+                f"K:{kills or 0}  RDS:{shots_fired or 0}  HITS:{breaches or 0}",
+                (6, size - 7),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
+                0.35,
                 (170, 225, 195),
                 1,
             )
@@ -710,19 +808,19 @@ class OpticalTracker:
         cv2.putText(bar, f"| {doctrine.value}", (128, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, dcol, 2)
 
         det_col = (70, 255, 140) if detector_txt.startswith("YOLO") else (100, 205, 240)
-        cv2.putText(bar, f"| {detector_txt}", (295, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, det_col, 1)
+        cv2.putText(bar, f"| {detector_txt}", (300, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, det_col, 1)
 
         comp_txt = "W:ON" if wind_comp_on else "W:OFF"
         comp_col = (70, 245, 160) if wind_comp_on else (60, 85, 255)
-        cv2.putText(bar, f"| {wind_label}", (465, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (185, 220, 235), 1)
-        cv2.putText(bar, comp_txt, (692, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, comp_col, 2)
+        cv2.putText(bar, f"| {wind_label}", (485, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (185, 220, 235), 1)
+        cv2.putText(bar, comp_txt, (720, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, comp_col, 2)
 
         cv2.putText(
             bar,
             f"| LMB:{spawn_type} WV:{'ON' if auto_waves else 'OFF'}",
-            (758, 24),
+            (795, 24),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.41,
+            0.42,
             (190, 215, 200),
             1,
         )
@@ -733,7 +831,7 @@ class OpticalTracker:
             adv_txt, adv_col = "FPV: LIVE", (210, 80, 255)
         else:
             adv_txt, adv_col = "[X]RL  [P]FPV", (145, 165, 170)
-        cv2.putText(bar, adv_txt, (total_width - 138, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, adv_col, 2)
+        cv2.putText(bar, adv_txt, (total_width - 142, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, adv_col, 2)
         return bar
 
     @staticmethod

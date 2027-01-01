@@ -8,7 +8,6 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WORLD_XML = str(PROJECT_ROOT / "assets" / "world.xml")
 
-# Phase 4 & 5 paths
 DATASETS_DIR = PROJECT_ROOT / "datasets"
 MODELS_DIR = PROJECT_ROOT / "trainingmodels"
 RESULTS_DIR = PROJECT_ROOT / "benchresults"
@@ -30,6 +29,7 @@ PITCH2_ACTUATOR = "pitch2_motor"
 
 CAM_WING1 = "cam_wing1"
 CAM_WING2 = "cam_wing2"
+CAM_ZENITH = "cam_zenith"
 CAM_FPV = "cam_fpv"
 
 MUZZLE_WING1 = "muzzle_wing1"
@@ -42,16 +42,21 @@ PIN2_POS = np.array([-0.07004, -0.00039, 0.27116], dtype=np.float64)
 WING1_ZERO_ELEV_RAD = math.radians(23.0)
 WING2_ZERO_ELEV_RAD = math.radians(22.0)
 
-KP_YAW = 110.0
-KD_YAW = 6.4
-KP_PITCH = 40.0
-KD_PITCH = 1.35
+# Critically damped smooth servo gains + 2nd-order acceleration profiling (zero snap/ringing)
+KP_YAW = 92.0
+KD_YAW = 7.4
+KP_PITCH = 34.0
+KD_PITCH = 1.65
 
 YAW_TORQUE_LIMIT = 80.0
 PITCH_TORQUE_LIMIT = 45.0
 
-MAX_YAW_RATE = 9.0
-MAX_PITCH_RATE = 7.0
+MAX_YAW_RATE = 6.4
+MAX_YAW_ACCEL = 22.0
+MAX_PITCH_RATE = 5.2
+MAX_PITCH_ACCEL = 18.0
+AIM_SMOOTH_TAU_S = 0.045
+ZENITH_SINGULARITY_R_M = 1.8
 LIMIT_MARGIN_RAD = 0.03
 
 MAX_DRONES = 6
@@ -61,7 +66,6 @@ DRONE_STANDBY_Z = 0.08
 ARENA_RADIUS_M = 22.0
 DEFENSE_PERIMETER_M = 2.0
 
-# 3D Kamikaze Impact & Emden Armor Integrity
 EMDEN_MAX_HP = 100
 EMDEN_HIT_DAMAGE = 35
 EMDEN_IMPACT_CENTER = np.array([0.0, 0.0, 0.35], dtype=np.float64)
@@ -69,26 +73,26 @@ EMDEN_IMPACT_RADIUS_M = 0.85
 
 RADAR_MAX_RANGE_M = 35.0
 RADAR_MIN_ELEV_DEG = -5.0
-RADAR_MAX_ELEV_DEG = 80.0
+RADAR_MAX_ELEV_DEG = 88.0
 RADAR_UPDATE_HZ = 25.0
 RADAR_POS_NOISE_STD_M = 0.14
 RADAR_MISS_PROB = 0.04
 
-# 2-Model Interacting Multiple Model (IMM) Kalman Filter
+# Smooth 2-Model Interacting Multiple Model (IMM) Kalman Filter
 KF_PROCESS_ACCEL_STD = 3.0
 KF_ACC_TAU_S = 0.85
 IMM_CV_TAU_S = 0.12
-IMM_CV_JERK_STD = 0.35
-IMM_MANEUVER_TAU_S = 0.90
-IMM_MANEUVER_JERK_STD = 9.5
-KF_MAX_ACCEL_MPS2 = 16.0
+IMM_CV_JERK_STD = 0.30
+IMM_MANEUVER_TAU_S = 0.85
+IMM_MANEUVER_JERK_STD = 5.5
+KF_MAX_ACCEL_MPS2 = 14.0
 KF_TRACK_TIMEOUT_S = 1.5
 KF_CONFIRM_HITS = 2
 
 OPTICAL_FOV_DEG = 35.0
 OPTICAL_LOCK_PX_THRESH = 48.0
 OPTICAL_COAST_S = 0.35
-OPTICAL_TERMINAL_OVERRIDE_M = 5.5   # Inside 5.5m, confirmed hostiles stay cleared for radar CIWS
+OPTICAL_TERMINAL_OVERRIDE_M = 5.5
 
 YOLO_IMGSZ = 416
 YOLO_CONF_THRESH = 0.30
@@ -113,35 +117,42 @@ MAX_TOF_S = 1.15
 POD_MIN_ELEV_DEG = -32.0
 POD_MAX_ELEV_DEG = 31.5
 
+# Roof Zenith Top-Attack Active Protection System (APS) for > 28 deg overhead blind-cone divers
+APS_ORIGIN = np.array([0.0, 0.0, 0.58], dtype=np.float64)
+APS_MAG_CAPACITY = 6
+APS_MIN_ELEV_DEG = 28.0
+APS_MAX_RANGE_M = 11.5
+APS_FIRE_RATE_HZ = 4.5
+APS_PROX_RADIUS_M = 0.68
+
 FIRE_RATE_HZ = 10.0
 CIWS_FIRE_RATE_HZ = 16.0
 PROJ_LIFETIME_S = 1.2
 PROJ_SPREAD_RAD = 0.0026
-CIWS_MAX_BRACKET_SPREAD_RAD = 0.010
+CIWS_MAX_BRACKET_SPREAD_RAD = 0.009
 DRONE_HIT_RADIUS_M = 0.38
 PROX_FUZE_RADIUS_M = 0.58
-PROX_ARM_TIME_S = 0.008             # Arms ~0.90m past turret center (eliminates 2.5m blind zone)
+PROX_ARM_TIME_S = 0.008
 DRONE_CENTER_Z_OFFSET = 0.05
-RECOIL_PITCH_KICK_RADS = 0.035
+RECOIL_PITCH_KICK_RADS = 0.025
 
 FIRE_MIN_KF_HITS = 3
 FIRE_AIM_TOL_DEG = 2.8
 CIWS_AIM_TOL_DEG = 4.2
-CIWS_MAX_AIM_TOL_DEG = 8.5          # Dynamic geometric expansion inside close proximity cone
+CIWS_MAX_AIM_TOL_DEG = 8.5
 FIRE_HOLD_TIME_S = 0.03
 
-# Two-Tier Engagement + Simultaneous Dual-Pod Rear-Sector Defense
 BURST_MAX_ROUNDS = 4
 BURST_COOLDOWN_S = 0.12
 CIWS_RANGE_THRESH_M = 11.5
 CIWS_CLOSING_THRESH_MPS = 6.0
-CIWS_ELEV_STOP_MARGIN_DEG = 9.0     # Allows airburst shots at 31.5 deg physical stop for close divers
-DUAL_POD_SECTOR_DEG = 26.0          # Rear pod tracks & fires simultaneously at targets in rear sector
+CIWS_ELEV_STOP_MARGIN_DEG = 8.0
+DUAL_POD_SECTOR_DEG = 26.0
 DUAL_POD_AIM_TOL_DEG = 3.5
 
-AMBUSH_MAX_CONSEC_BURSTS = 3
-AMBUSH_SWAP_COOLDOWN_S = 1.40
-AMBUSH_CROSSING_RATE_RADS = 0.45
+AMBUSH_MAX_CONSEC_BURSTS = 4
+AMBUSH_SWAP_COOLDOWN_S = 1.80
+AMBUSH_CROSSING_RATE_RADS = 0.55
 
 HOTL_AUTH_WINDOW_S = 2.5
 RWS_YAW_SPEED_RADS = 2.6

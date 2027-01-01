@@ -19,8 +19,9 @@ class ProjectileSlot:
     qvel_adr: int
     mass: float
     active: bool = False
-    pod: int = 1
+    pod: int = 1                     # 1=Wing1, 2=Wing2, 0=Zenith Roof APS
     target_id: Optional[int] = None
+    is_aps: bool = False
     launch_time: float = 0.0
     launch_pos: np.ndarray = None
     prev_pos: np.ndarray = None
@@ -74,7 +75,7 @@ def _quat_from_z(z_dir: np.ndarray) -> np.ndarray:
 
 
 class ProjectileManager:
-    """6x6 dual-pod launcher with aerodynamic wind/drag, CIWS bracketing, and RF proximity airbursts."""
+    """Dual 6x6 wing pods + 6-charge Zenith Roof Top-Attack APS with wind drag & RF proximity airburst."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, seed: int = 101):
         self.model = model
@@ -114,6 +115,10 @@ class ProjectileManager:
         self.last_fire_time: Dict[int, float] = {1: -1e9, 2: -1e9}
         self.min_fire_interval = 1.0 / cfg.FIRE_RATE_HZ
 
+        # Zenith Roof Top-Attack APS
+        self.aps_ammo: int = cfg.APS_MAG_CAPACITY
+        self.last_aps_fire_time: float = -1e9
+
         self.total_fired = 0
         self.total_hits = 0
         self.reset()
@@ -127,6 +132,7 @@ class ProjectileManager:
     def _park_slot(self, slot: ProjectileSlot) -> None:
         slot.active = False
         slot.target_id = None
+        slot.is_aps = False
         qa, va = slot.qpos_adr, slot.qvel_adr
         px = cfg.PROJ_STANDBY_XY[0] + 1.0 * slot.slot_id
         py = cfg.PROJ_STANDBY_XY[1]
@@ -141,8 +147,10 @@ class ProjectileManager:
         if reload_ammo:
             self._fill_pod(1)
             self._fill_pod(2)
+            self.aps_ammo = cfg.APS_MAG_CAPACITY
         self.last_fire_time = {1: -1e9, 2: -1e9}
         self.last_fired_tube = {1: (-1, -1e9), 2: (-1, -1e9)}
+        self.last_aps_fire_time = -1e9
         mujoco.mj_forward(self.model, self.data)
 
     def start_reload(self, pod: int, sim_time: float) -> bool:
@@ -158,11 +166,14 @@ class ProjectileManager:
         for pod in (1, 2):
             if self.start_reload(pod, sim_time):
                 started.append(pod)
+        if self.aps_ammo < cfg.APS_MAG_CAPACITY:
+            self.aps_ammo = cfg.APS_MAG_CAPACITY
         return started
 
     def instant_reload_all(self) -> None:
         self._fill_pod(1)
         self._fill_pod(2)
+        self.aps_ammo = cfg.APS_MAG_CAPACITY
 
     def update_reloads(self, sim_time: float) -> List[int]:
         completed: List[int] = []
@@ -207,6 +218,59 @@ class ProjectileManager:
             and (sim_time - self.last_fire_time[pod]) >= interval
         )
 
+    def can_fire_aps(self, sim_time: float) -> bool:
+        return (
+            self.aps_ammo > 0
+            and (sim_time - self.last_aps_fire_time) >= (1.0 / cfg.APS_FIRE_RATE_HZ)
+        )
+
+    def fire_aps(
+        self,
+        launch_dir: np.ndarray,
+        sim_time: float,
+        target_id: Optional[int] = None,
+    ) -> Optional[FireEvent]:
+        """Fires a vertical proximity-fuzed Top-Attack APS interceptor from the radome roof."""
+        if not self.can_fire_aps(sim_time) or not self.slots:
+            return None
+
+        slot = next((s for s in self.slots if not s.active), None)
+        if slot is None:
+            slot = min(self.slots, key=lambda s: s.launch_time)
+
+        ldir = np.asarray(launch_dir, dtype=np.float64)
+        ldir /= max(float(np.linalg.norm(ldir)), 1e-9)
+        origin = cfg.APS_ORIGIN.copy()
+        spawn_pos = origin + 0.14 * ldir
+        launch_vel = ldir * cfg.MUZZLE_SPEED_MPS
+
+        qa, va = slot.qpos_adr, slot.qvel_adr
+        self.data.qpos[qa : qa + 3] = spawn_pos
+        self.data.qpos[qa + 3 : qa + 7] = _quat_from_z(ldir)
+        self.data.qvel[va : va + 3] = launch_vel
+        self.data.qvel[va + 3 : va + 6] = 0.0
+        self.data.xfrc_applied[slot.body_id, :] = 0.0
+
+        slot.active = True
+        slot.pod = 0
+        slot.is_aps = True
+        slot.target_id = target_id
+        slot.launch_time = sim_time
+        slot.launch_pos = spawn_pos.copy()
+        slot.prev_pos = spawn_pos.copy()
+
+        self.aps_ammo -= 1
+        self.last_aps_fire_time = sim_time
+        self.total_fired += 1
+
+        return FireEvent(
+            sim_time=sim_time,
+            pod=0,
+            tube_idx=0,
+            tube_pos=origin,
+            launch_dir=ldir,
+        )
+
     def fire(
         self,
         pod: int,
@@ -246,6 +310,7 @@ class ProjectileManager:
 
         slot.active = True
         slot.pod = pod
+        slot.is_aps = False
         slot.target_id = target_id
         slot.launch_time = sim_time
         slot.launch_pos = spawn_pos.copy()
@@ -296,11 +361,9 @@ class ProjectileManager:
             self.data.xfrc_applied[slot.body_id, 3:] = 0.0
 
     def step_and_check_hits(self, sim_time: float, swarm) -> List[HitEvent]:
-        """Swept direct-impact + RF proximity-fuzed AHEAD airburst detonation check."""
         hits: List[HitEvent] = []
         active_drones = swarm.get_active_positions()
         direct_r_sq = cfg.DRONE_HIT_RADIUS_M ** 2
-        prox_r_sq = cfg.PROX_FUZE_RADIUS_M ** 2
 
         for slot in self.slots:
             if not slot.active:
@@ -309,6 +372,7 @@ class ProjectileManager:
             qa, va = slot.qpos_adr, slot.qvel_adr
             curr_pos = self.data.qpos[qa : qa + 3].copy()
             age = sim_time - slot.launch_time
+            prox_r_sq = (cfg.APS_PROX_RADIUS_M if slot.is_aps else cfg.PROX_FUZE_RADIUS_M) ** 2
 
             struck_id = None
             is_airburst = False
