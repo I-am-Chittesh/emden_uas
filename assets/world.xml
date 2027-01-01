@@ -24,7 +24,6 @@ world file for emden in mujuco
     <material name="beacon_red"   rgba="1.0 0.18 0.10 1" emission="1.0"/>
     <material name="tracer_mat"   rgba="1.0 0.82 0.22 1" emission="1.0" specular="0.1"/>
 
-    <!-- Skydio X2 single-instanced mesh & texture -->
     <texture name="x2_tex" type="2d" file="dronemodels/assets/X2_lowpoly_texture_SpinningProps_1024.png"/>
     <material name="x2_mat" texture="x2_tex" specular="0.35" shininess="0.35"/>
     <mesh name="x2_mesh" file="dronemodels/assets/X2_lowpoly.obj" scale="0.01 0.01 0.01"/>
@@ -34,14 +33,14 @@ world file for emden in mujuco
     <light pos="12 10 26" dir="-0.35 -0.30 -1" diffuse="0.90 0.90 0.88" castshadow="true"/>
     <light pos="-14 -12 18" dir="0.45 0.35 -1" diffuse="0.35 0.42 0.52" castshadow="false"/>
 
-    <!-- Tarmac proving ground -->
+    <!-- Overhead 110 deg Hemispherical Zenith EO Dome Camera (mounted above Emden radome, looks straight +Z) -->
+    <camera name="cam_zenith" pos="0 0 0.58" xyaxes="-1 0 0 0 1 0" fovy="110"/>
+
     <geom name="ground" type="plane" size="120 120 0.1" material="grid_mat" contype="1" conaffinity="3"/>
 
-    <!-- Defense Compound Props -->
     <geom name="turret_pad_outer" type="cylinder" pos="0 0 0.001" size="1.05 0.001" material="pad_hazard"   contype="0" conaffinity="0"/>
     <geom name="turret_pad_inner" type="cylinder" pos="0 0 0.002" size="0.95 0.001" material="pad_concrete" contype="0" conaffinity="0"/>
 
-    <!-- Perimeter defense posts with aviation beacons at 18m -->
     <geom name="post_n"  type="cylinder" pos="0 18 1.2"   size="0.10 1.2" material="barrier_mat" contype="0" conaffinity="0"/>
     <geom name="beac_n"  type="sphere"   pos="0 18 2.48"  size="0.11"     material="beacon_red"  contype="0" conaffinity="0"/>
     <geom name="post_s"  type="cylinder" pos="0 -18 1.2"  size="0.10 1.2" material="barrier_mat" contype="0" conaffinity="0"/>
@@ -51,13 +50,11 @@ world file for emden in mujuco
     <geom name="post_w"  type="cylinder" pos="-18 0 1.2"  size="0.10 1.2" material="barrier_mat" contype="0" conaffinity="0"/>
     <geom name="beac_w"  type="sphere"   pos="-18 0 2.48" size="0.11"     material="beacon_red"  contype="0" conaffinity="0"/>
 
-    <!-- Tactical perimeter blast barriers -->
     <geom name="wall_ne" type="box" pos="13 13 0.55"  euler="0 0 -0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
     <geom name="wall_nw" type="box" pos="-13 13 0.55" euler="0 0  0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
     <geom name="wall_se" type="box" pos="13 -13 0.55" euler="0 0  0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
     <geom name="wall_sw" type="box" pos="-13 -13 0.55" euler="0 0 -0.785" size="2.2 0.25 0.55" material="barrier_mat" contype="0" conaffinity="0"/>
 
-    <!-- Reusable 6-drone swarm pool (drone_5 carries cam_fpv for Red-Team Pilot mode) -->
     <body name="drone_0" pos="80 80 0.08">
       <freejoint name="drone_0_joint"/>
       <geom name="drone_0_vis" type="mesh" mesh="x2_mesh" material="x2_mat" quat="0 0 1 1" contype="0" conaffinity="0" mass="0"/>
@@ -87,11 +84,9 @@ world file for emden in mujuco
       <freejoint name="drone_5_joint"/>
       <geom name="drone_5_vis" type="mesh" mesh="x2_mesh" material="x2_mat" quat="0 0 1 1" contype="0" conaffinity="0" mass="0"/>
       <geom name="drone_5_col" type="box" size="0.22 0.22 0.08" pos="0 0 0.05" mass="1.325" rgba="0 0 0 0"/>
-      <!-- Red-Team FPV nose camera: looks forward (+X) tilted 10 deg downward -->
       <camera name="cam_fpv" pos="0.24 0.0 0.08" xyaxes="0 -1 0 0.1736 0 0.9848" fovy="78"/>
     </body>
 
-    <!-- Reusable 16-round elongated kinetic tracer capsules -->
     <body name="proj_0"  pos="90 -90 0.18"><freejoint name="proj_0_joint"/><geom name="proj_0_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
     <body name="proj_1"  pos="91 -90 0.18"><freejoint name="proj_1_joint"/><geom name="proj_1_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
     <body name="proj_2"  pos="92 -90 0.18"><freejoint name="proj_2_joint"/><geom name="proj_2_geom"  type="capsule" size="0.022 0.13" mass="0.045" contype="2" conaffinity="0" material="tracer_mat"/></body>
