@@ -1,3 +1,7 @@
+'''
+optical cam vision for emden
+'''
+
 import math
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -29,11 +33,12 @@ class OpticalResult:
     cue_d_pitch_rad: float
     area_px: float
     conf: float = 0.0
-    source: str = "CV"
-    all_dets: Optional[List[YOLODetection]] = None
+    source: str = "CV-BLOB"
+    all_yolo_dets: Optional[List[YOLODetection]] = None
 
 
 def _draw_brackets(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, col: Tuple[int, int, int], t: int = 2) -> None:
+    """MIL-SPEC corner-bracket target designation box."""
     L = max(6, min(14, (x1 - x0) // 3, (y1 - y0) // 3))
     cv2.line(img, (x0, y0), (x0 + L, y0), col, t)
     cv2.line(img, (x0, y0), (x0, y0 + L), col, t)
@@ -46,14 +51,14 @@ def _draw_brackets(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, col: Tup
 
 
 class OpticalTracker:
-    """Stage 2 optical tracker (YOLO26n ONNX + OpenCV fallback) & MIL-SPEC C2 Console HUD."""
+    """Stage 2 optical tracker (YOLO26n ONNX + OpenCV Blob) + MIL-SPEC C2 HUD & PPI Scope."""
 
     def __init__(
         self,
         model: mujoco.MjModel,
         width: int = cfg.RENDER_W,
         height: int = cfg.RENDER_H,
-        enable_yolo: bool = True,
+        enable_yolo: bool = False,
     ):
         self.model = model
         self.w = width
@@ -70,16 +75,20 @@ class OpticalTracker:
             for name, cid in self.cam_ids.items()
         }
 
-        self.yolo = YOLOUASDetector() if enable_yolo else None
-        self.use_yolo = bool(self.yolo is not None and self.yolo.available)
+        self.yolo: Optional[YOLOUASDetector] = YOLOUASDetector(cfg.YOLO_ONNX_PATH) if enable_yolo else None
+        self.use_yolo: bool = bool(self.yolo is not None and self.yolo.available)
 
-    @property
-    def yolo_available(self) -> bool:
-        return bool(self.yolo is not None and self.yolo.available)
+    def toggle_detector(self) -> str:
+        """Toggles between trained YOLO26n ONNX and OpenCV contrast-blob baseline."""
+        if self.yolo is None or not self.yolo.available:
+            self.use_yolo = False
+            return "CV-BLOB (YOLO ONNX not found)"
+        self.use_yolo = not self.use_yolo
+        return "YOLO26n" if self.use_yolo else "CV-BLOB"
 
-    def vision_status_label(self) -> str:
-        if self.use_yolo and self.yolo_available:
-            return f"YOLO26n ({self.yolo.last_ms:4.1f}ms)"
+    def detector_status_text(self) -> str:
+        if self.use_yolo and self.yolo is not None:
+            return f"YOLO26n {self.yolo.last_ms:4.1f}ms"
         return "CV-BLOB"
 
     def project_point(
@@ -102,54 +111,54 @@ class OpticalTracker:
         v = self.cy - f * (float(p_cam[1]) / depth)
         return u, v, depth
 
-    def _track_yolo(
+    def _track_with_yolo(
         self,
         data: mujoco.MjData,
         cam_name: str,
         frame_bgr: np.ndarray,
         radar_track: Optional[TrackEstimate],
     ) -> OpticalResult:
-        dets = self.yolo.detect(frame_bgr)
+        dets = self.yolo.detect(frame_bgr) if self.yolo is not None else []
         if radar_track is None:
             return OpticalResult(
-                cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0,
-                conf=0.0, source="YOLO", all_dets=dets,
+                cam_name, False, False, None, None, None, (0.0, 0.0),
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "YOLO26n", dets,
             )
 
         proj = self.project_point(data, cam_name, radar_track.pos)
         if proj is None:
             return OpticalResult(
-                cam_name, False, False, None, None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0,
-                conf=0.0, source="YOLO", all_dets=dets,
+                cam_name, False, False, None, None, None, (0.0, 0.0),
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "YOLO26n", dets,
             )
 
         u_gate, v_gate, _ = proj
-        gate_vis = (-20.0 <= u_gate <= self.w + 20.0 and -20.0 <= v_gate <= self.h + 20.0)
-        gu = int(np.clip(round(u_gate), 0, self.w - 1))
-        gv = int(np.clip(round(v_gate), 0, self.h - 1))
-        if not gate_vis or not dets:
+        gate_vis = (-16.0 <= u_gate <= self.w + 16.0 and -16.0 <= v_gate <= self.h + 16.0)
+        if not gate_vis:
             return OpticalResult(
-                cam_name, False, gate_vis, (gu, gv) if gate_vis else None, None, None,
-                (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0,
-                conf=0.0, source="YOLO", all_dets=dets,
+                cam_name, False, False, None, None, None, (0.0, 0.0),
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "YOLO26n", dets,
             )
 
-        # Associate highest-scoring YOLO UAS detection near the radar Kalman cue
-        best_det = None
+        gu = int(np.clip(round(u_gate), 0, self.w - 1))
+        gv = int(np.clip(round(v_gate), 0, self.h - 1))
+
+        # Associate closest high-confidence YOLO UAS detection inside the radar cue gate
+        best_det: Optional[YOLODetection] = None
         best_score = -1e9
+        gate_r = 85.0
         for d in dets:
-            dist_gate = math.hypot(d.center_uv[0] - u_gate, d.center_uv[1] - v_gate)
-            if dist_gate > 115.0:
-                continue
-            score = d.conf * 100.0 - 0.85 * dist_gate
-            if score > best_score:
-                best_score = score
-                best_det = d
+            dist = math.hypot(d.center_uv[0] - u_gate, d.center_uv[1] - v_gate)
+            if dist <= gate_r:
+                score = d.conf * 100.0 - 0.85 * dist
+                if score > best_score:
+                    best_score = score
+                    best_det = d
 
         if best_det is None:
             return OpticalResult(
-                cam_name, False, True, (gu, gv), None, None, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0,
-                conf=0.0, source="YOLO", all_dets=dets,
+                cam_name, False, True, (gu, gv), None, None, (0.0, 0.0),
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "YOLO26n", dets,
             )
 
         cx_det, cy_det = best_det.center_uv
@@ -158,22 +167,28 @@ class OpticalTracker:
         err_v = cy_det - self.cy
         f = self.focal_px[cam_name]
 
+        d_yaw = -math.atan2(err_u, f)
+        d_pitch = -math.atan2(err_v, f)
+        cue_d_yaw = -math.atan2(cx_det - u_gate, f)
+        cue_d_pitch = -math.atan2(cy_det - v_gate, f)
+        locked = math.hypot(err_u, err_v) <= cfg.OPTICAL_LOCK_PX_THRESH
+
         return OpticalResult(
             cam_name=cam_name,
-            locked=(math.hypot(err_u, err_v) <= cfg.OPTICAL_LOCK_PX_THRESH),
+            locked=locked,
             gate_visible=True,
             gate_uv=(gu, gv),
             det_uv=(int(round(cx_det)), int(round(cy_det))),
-            bbox=best_det.bbox,
+            bbox=(bx, by, bw, bh),
             err_px=(err_u, err_v),
-            d_yaw_rad=-math.atan2(err_u, f),
-            d_pitch_rad=-math.atan2(err_v, f),
-            cue_d_yaw_rad=-math.atan2(cx_det - u_gate, f),
-            cue_d_pitch_rad=-math.atan2(cy_det - v_gate, f),
+            d_yaw_rad=d_yaw,
+            d_pitch_rad=d_pitch,
+            cue_d_yaw_rad=cue_d_yaw,
+            cue_d_pitch_rad=cue_d_pitch,
             area_px=float(bw * bh),
             conf=best_det.conf,
-            source="YOLO",
-            all_dets=dets,
+            source="YOLO26n",
+            all_yolo_dets=dets,
         )
 
     def track_camera(
@@ -184,8 +199,8 @@ class OpticalTracker:
         radar_track: Optional[TrackEstimate],
         allow_yolo: bool = True,
     ) -> OpticalResult:
-        if allow_yolo and self.use_yolo and self.yolo_available:
-            return self._track_yolo(data, cam_name, frame_bgr, radar_track)
+        if self.use_yolo and allow_yolo and self.yolo is not None and self.yolo.available:
+            return self._track_with_yolo(data, cam_name, frame_bgr, radar_track)
 
         if radar_track is None:
             return OpticalResult(
@@ -261,21 +276,28 @@ class OpticalTracker:
         err_v = cy_det - self.cy
         f = self.focal_px[cam_name]
 
+        d_yaw = -math.atan2(err_u, f)
+        d_pitch = -math.atan2(err_v, f)
+        cue_d_yaw = -math.atan2(cx_det - u_gate, f)
+        cue_d_pitch = -math.atan2(cy_det - v_gate, f)
+        locked = math.hypot(err_u, err_v) <= cfg.OPTICAL_LOCK_PX_THRESH
+
         return OpticalResult(
             cam_name=cam_name,
-            locked=(math.hypot(err_u, err_v) <= cfg.OPTICAL_LOCK_PX_THRESH),
+            locked=locked,
             gate_visible=True,
             gate_uv=(gu, gv),
             det_uv=(int(round(cx_det)), int(round(cy_det))),
             bbox=bbox,
             err_px=(err_u, err_v),
-            d_yaw_rad=-math.atan2(err_u, f),
-            d_pitch_rad=-math.atan2(err_v, f),
-            cue_d_yaw_rad=-math.atan2(cx_det - u_gate, f),
-            cue_d_pitch_rad=-math.atan2(cy_det - v_gate, f),
+            d_yaw_rad=d_yaw,
+            d_pitch_rad=d_pitch,
+            cue_d_yaw_rad=cue_d_yaw,
+            cue_d_pitch_rad=cue_d_pitch,
             area_px=area,
             conf=0.0,
-            source="CV",
+            source="CV-BLOB",
+            all_yolo_dets=None,
         )
 
     def _draw_6x6_matrix(
@@ -335,7 +357,7 @@ class OpticalTracker:
         splash_text: Optional[str] = None,
         data: Optional[mujoco.MjData] = None,
         fpv_id: Optional[int] = None,
-        rl_id: Optional[int] = None,
+        rl_boss_id: Optional[int] = None,
         wind_comp_on: Optional[bool] = None,
     ) -> np.ndarray:
         img = frame_bgr.copy()
@@ -364,16 +386,16 @@ class OpticalTracker:
             cv2.line(img, (cx - 3, cy + tick), (cx + 3, cy + tick), ret_col, 1)
         cv2.circle(img, (cx, cy), 1, ret_col, -1)
 
-        # Draw all non-primary YOLO26n detections in FOV
-        if opt.all_dets:
-            for d in opt.all_dets:
+        # Draw any secondary YOLO26n UAS detections visible in the same FOV
+        if opt.all_yolo_dets:
+            for d in opt.all_yolo_dets:
                 if opt.bbox is not None and d.bbox == opt.bbox:
                     continue
                 dx, dy, dw, dh = d.bbox
-                cv2.rectangle(img, (dx, dy), (dx + dw, dy + dh), (180, 220, 60), 1)
+                cv2.rectangle(img, (dx, dy), (dx + dw, dy + dh), (180, 210, 60), 1)
                 cv2.putText(
                     img, f"UAS {d.conf:.2f}", (dx, max(42, dy - 4)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 220, 60), 1,
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 220, 80), 1,
                 )
 
         if opt.gate_visible and opt.gate_uv is not None:
@@ -383,9 +405,9 @@ class OpticalTracker:
         if opt.bbox is not None and opt.det_uv is not None:
             bx, by, bw, bh = opt.bbox
             is_fpv_target = (track is not None and fpv_id is not None and track.track_id == fpv_id)
-            is_rl_target = (track is not None and rl_id is not None and track.track_id == rl_id)
+            is_rl_target = (track is not None and rl_boss_id is not None and track.track_id == rl_boss_id)
             if is_rl_target:
-                bcol = (40, 120, 255)
+                bcol = (40, 115, 255)
             elif is_fpv_target:
                 bcol = (210, 60, 255)
             else:
@@ -393,14 +415,15 @@ class OpticalTracker:
             _draw_brackets(img, bx - 6, by - 6, bx + bw + 6, by + bh + 6, bcol, 2)
             if track is not None:
                 if is_rl_target:
-                    base_lbl = f"RL-BOSS"
+                    base_lbl = f"RL-T{track.track_id}"
                 elif is_fpv_target:
                     base_lbl = f"FPV-T{track.track_id}"
                 else:
                     base_lbl = f"T{track.track_id}"
-                lbl = f"UAS {opt.conf:.2f} [{base_lbl}]" if opt.source == "YOLO" and opt.conf > 0 else base_lbl
-                cv2.putText(img, lbl, (bx - 4, max(44, by - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, bcol, 1)
+                lbl = f"{base_lbl} {opt.conf:.2f}" if (opt.source == "YOLO26n" and opt.conf > 0.0) else base_lbl
+                cv2.putText(img, lbl, (bx - 4, max(44, by - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, bcol, 1)
 
+        # Ballistic Lead Pipper
         if is_primary and solution is not None and solution.valid and data is not None:
             aim_proj = self.project_point(data, cam_name, solution.aim_pos)
             if aim_proj is not None:
@@ -424,8 +447,13 @@ class OpticalTracker:
             cv2.rectangle(img, (bx0, by0), (bx0 + int(bw_bar * reload_prog), by0 + 16), (0, 195, 255), -1)
             cv2.rectangle(img, (bx0 - 2, by0 - 2), (bx0 + bw_bar + 2, by0 + 18), (0, 220, 255), 1)
             cv2.putText(
-                img, f"RELOADING {int(reload_prog * 100):3d}%",
-                (bx0 + 30, by0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1,
+                img,
+                f"RELOADING {int(reload_prog * 100):3d}%",
+                (bx0 + 30, by0 + 13),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (255, 255, 255),
+                1,
             )
 
         if is_primary and fsm_state == FireControlState.AUTH_REQ:
@@ -435,8 +463,13 @@ class OpticalTracker:
             cv2.rectangle(img, (cx - 142, 38), (cx + 142, 68), (40, 220, 255), 2)
             tid_s = f"T{track.track_id}" if track is not None else "TGT"
             cv2.putText(
-                img, f"AUTH REQ ({tid_s}) - PRESS [ENTER]",
-                (cx - 130, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1,
+                img,
+                f"AUTH REQ ({tid_s}) - PRESS [ENTER]",
+                (cx - 130, 58),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                (255, 255, 255),
+                1,
             )
 
         if reload_prog is not None:
@@ -467,10 +500,14 @@ class OpticalTracker:
         cv2.addWeighted(overlay, 0.72, img, 0.28, 0, img)
 
         ammo_str = f" {ammo:02d}/{cfg.POD_MAG_CAPACITY}" if ammo is not None else ""
-        src_tag = " [YOLO]" if (is_primary and opt.source == "YOLO") else ""
-        pod_label = f"W{pod_num} {'PRI' if is_primary else 'SEC'} |{ammo_str}{src_tag}"
-        cv2.putText(img, pod_label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 238, 235), 1)
-        cv2.putText(img, mode_txt, (self.w - 130, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.47, mode_col, 2)
+        pod_label = f"W{pod_num} {'PRI' if is_primary else 'SEC'} |{ammo_str}"
+        cv2.putText(img, pod_label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 238, 235), 1)
+        cv2.putText(img, mode_txt, (self.w - 132, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, mode_col, 2)
+
+        # Active optical backend badge inside primary viewport
+        if is_primary:
+            det_col = (80, 255, 140) if opt.source == "YOLO26n" else (120, 200, 235)
+            cv2.putText(img, f"OPT:{opt.source}", (8, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.36, det_col, 1)
 
         pitch_deg = math.degrees(turret.p1_rad if pod_num == 1 else turret.p2_rad)
         elev_deg = pitch_deg + math.degrees(
@@ -514,7 +551,7 @@ class OpticalTracker:
         wind_vec: Optional[np.ndarray] = None,
         wind_comp_on: Optional[bool] = None,
         fpv_id: Optional[int] = None,
-        rl_id: Optional[int] = None,
+        rl_boss_id: Optional[int] = None,
         click_ripples: Optional[List[Tuple[float, float, float]]] = None,
     ) -> np.ndarray:
         panel = np.full((size, size, 3), (10, 16, 14), dtype=np.uint8)
@@ -571,15 +608,15 @@ class OpticalTracker:
             py = int(c - float(tr.pos[1]) * scale)
             is_pri = (tr.track_id == primary_id)
             is_fpv = (fpv_id is not None and tr.track_id == fpv_id)
-            is_rl = (rl_id is not None and tr.track_id == rl_id)
+            is_rl = (rl_boss_id is not None and tr.track_id == rl_boss_id)
 
             if is_rl:
-                col = (40, 110, 255)
+                col = (40, 115, 255)
                 pts = np.array([[px, py - 7], [px + 6, py + 5], [px - 6, py + 5]], dtype=np.int32)
                 cv2.fillPoly(panel, [pts], col)
                 if is_pri:
-                    cv2.circle(panel, (px, py), 9, (60, 255, 100), 1)
-                tag = "RL-AI"
+                    cv2.circle(panel, (px, py), 10, (60, 255, 100), 1)
+                tag = "RL"
             elif is_fpv:
                 col = (210, 65, 255)
                 pts = np.array([[px, py - 6], [px + 6, py], [px, py + 6], [px - 6, py]], dtype=np.int32)
@@ -621,7 +658,11 @@ class OpticalTracker:
             cv2.putText(
                 panel,
                 f"KILLS:{kills or 0}  RDS:{shots_fired or 0}  BRCH:{breaches or 0}",
-                (8, size - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (170, 225, 195), 1,
+                (8, size - 9),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (170, 225, 195),
+                1,
             )
         return panel
 
@@ -634,9 +675,10 @@ class OpticalTracker:
         spawn_type: str,
         fpv_active: bool,
         auto_waves: bool,
-        vision_label: str = "CV-BLOB",
-        rl_active: bool = False,
+        detector_txt: str = "CV-BLOB",
+        rl_boss_active: bool = False,
     ) -> np.ndarray:
+        """Top MIL-SPEC Command & Control status bar."""
         bar = np.full((38, total_width, 3), (12, 16, 20), dtype=np.uint8)
         cv2.line(bar, (0, 37), (total_width, 37), (45, 85, 70), 1)
 
@@ -646,27 +688,33 @@ class OpticalTracker:
             EngagementDoctrine.RWS: (80, 240, 255),
         }
         dcol = doc_colors.get(doctrine, (220, 220, 220))
-        cv2.putText(bar, f"DOC:{doctrine.value}", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, dcol, 2)
+        cv2.putText(bar, f"DOC:{doctrine.value}", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, dcol, 2)
 
-        vcol = (80, 255, 150) if "YOLO" in vision_label else (170, 195, 205)
-        cv2.putText(bar, f"| OPT:{vision_label}", (220, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, vcol, 1)
+        det_col = (70, 255, 140) if detector_txt.startswith("YOLO") else (100, 205, 240)
+        cv2.putText(bar, f"| OPT:{detector_txt}", (205, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, det_col, 1)
 
-        comp_txt = "W-COMP:ON" if wind_comp_on else "W-COMP:OFF"
+        comp_txt = "COMP:ON" if wind_comp_on else "COMP:OFF"
         comp_col = (70, 245, 160) if wind_comp_on else (60, 85, 255)
-        cv2.putText(bar, f"| {wind_label}", (450, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (185, 220, 235), 1)
-        cv2.putText(bar, comp_txt, (665, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, comp_col, 2)
+        cv2.putText(bar, f"| {wind_label}", (420, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (185, 220, 235), 1)
+        cv2.putText(bar, comp_txt, (655, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, comp_col, 2)
 
         cv2.putText(
-            bar, f"| LMB:{spawn_type} WV:{'ON' if auto_waves else 'OFF'}",
-            (775, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (185, 210, 195), 1,
+            bar,
+            f"| LMB:{spawn_type} WV:{'ON' if auto_waves else 'OFF'}",
+            (748, 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (190, 215, 200),
+            1,
         )
 
-        if rl_active:
-            cv2.putText(bar, "RL-BOSS:LIVE", (total_width - 135, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (50, 125, 255), 2)
+        if rl_boss_active:
+            adv_txt, adv_col = "RL-BOSS: LIVE", (40, 125, 255)
         elif fpv_active:
-            cv2.putText(bar, "FPV:LIVE", (total_width - 115, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (210, 80, 255), 2)
+            adv_txt, adv_col = "FPV: LIVE", (210, 80, 255)
         else:
-            cv2.putText(bar, "[X]RL [P]FPV", (total_width - 130, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (145, 165, 170), 1)
+            adv_txt, adv_col = "[X]RL  [P]FPV", (145, 165, 170)
+        cv2.putText(bar, adv_txt, (total_width - 140, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, adv_col, 2)
         return bar
 
     @staticmethod
@@ -675,18 +723,18 @@ class OpticalTracker:
         cv2.line(bar, (0, 0), (total_width, 0), (35, 65, 55), 1)
         if fpv_active:
             txt = (
-                "FPV: [WASD] Fly  [ARROWS] Alt/Yaw  [SHIFT] Boost  [P] Respawn  [O] Exit  |  "
+                "FPV: [WASD] Fly [ARROWS] Alt/Yaw [SHIFT] Boost [P] Respawn [O] Exit | "
                 "[Y] YOLO/CV  [X] RL-Boss  [1/2/3] Doc  [K] WindComp  [C] Clear"
             )
         elif doctrine == EngagementDoctrine.RWS:
             txt = (
-                "RWS: [ARROWS] Slew  [SHIFT] Fast  [SPACE] Fire  [TAB] Swap Pod  |  "
+                "RWS: [ARROWS] Slew [SHIFT] Fast [SPACE] Fire [TAB] Pod | "
                 "[Y] YOLO/CV  [X] RL-Boss  [1/2/3] Doc  [K] WindComp  [LMB/RMB PPI] Spawn/Lock"
             )
         else:
             txt = (
-                "[1]AUTO [2]HOTL([ENTER]) [3]RWS | [Y]YOLO/CV [X]RL-Boss [P]FPV | "
-                "[K]WindComp [B/[/]]Wind | [LMB/RMB PPI]Spawn([T])/Lock [R]Reload [C]Clear"
+                "[1]AUTO [2]HOTL([ENTER]) [3]RWS | [Y]YOLO26n/CV [X]RL-Boss [P]FPV | "
+                "[K]WindComp [B/[/]]Wind | [LMB PPI]Spawn([T]) [R]Reload [C]Clear"
             )
         cv2.putText(bar, txt, (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (165, 195, 185), 1)
         return bar
@@ -731,13 +779,22 @@ class OpticalTracker:
 
         boost_tag = " [BOOST]" if telem.boosting else ""
         cv2.putText(
-            img, f"SPD:{telem.speed_mps:4.1f}m/s{boost_tag}",
-            (10, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.46,
-            (80, 240, 255) if telem.boosting else (210, 230, 220), 1,
+            img,
+            f"SPD:{telem.speed_mps:4.1f}m/s{boost_tag}",
+            (10, h - 12),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (80, 240, 255) if telem.boosting else (210, 230, 220),
+            1,
         )
         cv2.putText(
-            img, f"ALT:{telem.alt_m:3.1f}m  RNG:{telem.dist_to_turret_m:4.1f}m  HDG:{telem.heading_deg:03.0f}d",
-            (w - 295, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (210, 230, 220), 1,
+            img,
+            f"ALT:{telem.alt_m:3.1f}m  RNG:{telem.dist_to_turret_m:4.1f}m  HDG:{telem.heading_deg:03.0f}d",
+            (w - 295, h - 12),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (210, 230, 220),
+            1,
         )
 
         if telem.neutralized:
