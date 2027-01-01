@@ -1,3 +1,7 @@
+'''
+env file for rl and rl trainer
+'''
+
 import os
 import sys
 import math
@@ -32,7 +36,10 @@ def build_red_observation(
     active_proj_velocities: list,
     ammo_frac: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Builds rotationally-invariant 18-D observation in the drone's radial/tangential/up frame."""
+    """
+    Builds the rotationally-invariant 18-D observation in the drone's radial/tangential/up frame.
+    Matches src/sim_world/swarm.py:_build_rl_obs 1-to-1.
+    """
     rx, ry = float(drone_pos[0]), float(drone_pos[1])
     r_horiz = math.hypot(rx, ry)
     if r_horiz > 1e-5:
@@ -100,12 +107,23 @@ def action_to_world_velocity(
     action: np.ndarray,
     e_r: np.ndarray,
     e_t: np.ndarray,
+    drone_pos: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Maps normalized radial/tangential/vertical action [-1, 1]^3 into world velocity command."""
+    """
+    Maps normalized policy output [-1, 1]^3 into committed inward-attacking kamikaze velocity.
+    Matches src/sim_world/swarm.py:_rl_action_to_vel 1-to-1.
+    """
     a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-    vr = a[0] * cfg.RL_MAX_SPEED_MPS
-    vt = a[1] * cfg.RL_MAX_SPEED_MPS
+    vr = -2.5 - 0.5 * (1.0 - a[0]) * (cfg.RL_MAX_SPEED_MPS - 2.5)
+    vt = a[1] * (cfg.RL_MAX_SPEED_MPS * 0.85)
     vz = a[2] * cfg.RL_MAX_VERT_MPS
+
+    if drone_pos is not None:
+        r_h = math.hypot(float(drone_pos[0]), float(drone_pos[1]))
+        if r_h < 4.0:
+            z_err = float(cfg.EMDEN_IMPACT_CENTER[2]) - float(drone_pos[2])
+            vz = float(np.clip(vz + 1.8 * z_err, -cfg.RL_MAX_VERT_MPS, cfg.RL_MAX_VERT_MPS))
+
     v_world = vr * e_r + vt * e_t + np.array([0.0, 0.0, vz], dtype=np.float64)
     h_spd = math.hypot(float(v_world[0]), float(v_world[1]))
     if h_spd > cfg.RL_MAX_SPEED_MPS:
@@ -116,11 +134,14 @@ def action_to_world_velocity(
 
 
 class EmdenRedTeamEnv(gym.Env):
-    """Fast headless physics-only C-UAS Gymnasium env for PPO Red-Team evasion training."""
+    """
+    Fast headless physics-only C-UAS environment for training a committed Kamikaze PPO Red-Team Drone
+    to evade Emden's curved-lead crosswind fire and slam directly into Emden's 3D chassis (<= 0.85m).
+    """
 
     metadata = {"render_modes": []}
 
-    def __init__(self, curriculum_stage: int = 1, max_steps: int = 600, seed: int = 0):
+    def __init__(self, curriculum_stage: int = 1, max_steps: int = 450, seed: int = 0):
         super().__init__()
         self.curriculum_stage = int(curriculum_stage)
         self.max_steps = int(max_steps)
@@ -144,10 +165,9 @@ class EmdenRedTeamEnv(gym.Env):
         self.rng = np.random.default_rng(seed)
         self.drone_id = cfg.FPV_DRONE_ID
         self.step_count = 0
-        self.prev_dist = 16.0
-        self.min_dist = 16.0
+        self.prev_dist_3d = 16.0
+        self.min_dist_3d = 16.0
         self.prev_action = np.zeros(3, dtype=np.float64)
-        self.prev_vt = 0.0
         self._last_er = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         self._last_et = np.array([0.0, 1.0, 0.0], dtype=np.float64)
 
@@ -205,20 +225,23 @@ class EmdenRedTeamEnv(gym.Env):
         self.wind.bearing_rad = float(self.rng.uniform(0.0, 2.0 * math.pi))
         if self.curriculum_stage == 0:
             self.wind.set_preset(int(self.rng.choice([0, 1])))
-            start_r = float(self.rng.uniform(11.0, 15.5))
+            start_r = float(self.rng.uniform(10.5, 14.5))
         else:
             self.wind.set_preset(int(self.rng.choice([0, 1, 2, 2, 3])))
-            start_r = float(self.rng.uniform(14.5, 19.5))
+            start_r = float(self.rng.uniform(14.5, 19.0))
 
         start_az = float(self.rng.uniform(0.0, 2.0 * math.pi))
-        start_alt = float(self.rng.uniform(2.2, 5.0))
+        start_alt = float(self.rng.uniform(2.0, 4.8))
         self.swarm.spawn_fpv_pilot(azimuth_rad=start_az, start_range=start_r, altitude=start_alt)
 
+        slot = self.swarm.slots[self.drone_id]
+        init_pos = self.data.qpos[slot.qpos_adr : slot.qpos_adr + 3]
+        init_d3 = float(np.linalg.norm(init_pos - cfg.EMDEN_IMPACT_CENTER))
+
         self.step_count = 0
-        self.prev_dist = start_r
-        self.min_dist = start_r
+        self.prev_dist_3d = init_d3
+        self.min_dist_3d = init_d3
         self.prev_action = np.zeros(3, dtype=np.float64)
-        self.prev_vt = 0.0
         mujoco.mj_forward(self.model, self.data)
 
         return self._get_obs(), {}
@@ -226,18 +249,19 @@ class EmdenRedTeamEnv(gym.Env):
     def step(self, action: np.ndarray) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         self.step_count += 1
         a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-        v_cmd = action_to_world_velocity(a, self._last_er, self._last_et)
+        slot = self.swarm.slots[self.drone_id]
+        pos_now = self.data.qpos[slot.qpos_adr : slot.qpos_adr + 3]
+        v_cmd = action_to_world_velocity(a, self._last_er, self._last_et, drone_pos=pos_now)
 
         self.swarm.fpv_cmd_vel = v_cmd
         self.swarm.fpv_boosting = bool(float(np.linalg.norm(v_cmd[:2])) > 10.0)
-        slot = self.swarm.slots[self.drone_id]
-        pos_now = self.data.qpos[slot.qpos_adr : slot.qpos_adr + 3]
         self.swarm.fpv_heading_rad = math.atan2(-float(pos_now[1]), -float(pos_now[0]))
 
-        breached = False
+        kamikaze_hit = False
         killed = False
         shots_at_me = 0
-        self.proj_mgr.min_fire_interval = (1.0 / 4.5) if self.curriculum_stage == 0 else (1.0 / cfg.FIRE_RATE_HZ)
+
+        self.proj_mgr.min_fire_interval = (1.0 / 4.0) if self.curriculum_stage == 0 else (1.0 / cfg.FIRE_RATE_HZ)
 
         for _ in range(cfg.RL_CONTROL_SUBSTEPS):
             sim_t = float(self.data.time)
@@ -245,9 +269,9 @@ class EmdenRedTeamEnv(gym.Env):
             wind_vec = self.wind.get_wind(sim_t)
 
             self.proj_mgr.update_reloads(sim_t)
-            b_ids = self.swarm.apply_flight_forces()
-            if self.drone_id in b_ids:
-                breached = True
+            impacted_ids = self.swarm.apply_flight_forces()
+            if self.drone_id in impacted_ids:
+                kamikaze_hit = True
                 break
 
             tracks = self.radar.step(sim_t, self.swarm.get_active_positions())
@@ -264,6 +288,7 @@ class EmdenRedTeamEnv(gym.Env):
                     wind_vel=wind_vec,
                     drag_k=cfg.PROJ_DRAG_K,
                     compensate_wind=True,
+                    target_acc=primary.acc,
                 )
                 aim_pos = solution.aim_pos if solution.valid else primary.pos
 
@@ -272,6 +297,8 @@ class EmdenRedTeamEnv(gym.Env):
                 dt=dt,
                 pod_ready=self.proj_mgr.get_pod_ready_map(),
                 pod_reloading=self.proj_mgr.reloading,
+                primary_vel=(primary.vel if primary is not None else None),
+                sim_time=sim_t,
             )
 
             active_pod = turret_state.active_pod
@@ -288,12 +315,14 @@ class EmdenRedTeamEnv(gym.Env):
                 ammo_remaining=self.proj_mgr.ammo[active_pod],
                 is_reloading=self.proj_mgr.reloading[active_pod],
                 target_id=(primary.track_id if primary is not None else None),
+                is_swapping_pod=turret_state.ambush_active,
             )
 
             if should_fire and self.proj_mgr.can_fire(active_pod, sim_t):
                 fe = self.proj_mgr.fire(active_pod, sim_t, target_id=self.drone_id)
                 if fe is not None:
                     self.controller.apply_recoil(active_pod)
+                    self.fsm.notify_round_fired(sim_t, self.drone_id)
                     shots_at_me += 1
 
             self.proj_mgr.apply_aerodynamics(wind_vec, drag_k=cfg.PROJ_DRAG_K)
@@ -306,51 +335,47 @@ class EmdenRedTeamEnv(gym.Env):
 
         obs = self._get_obs()
         d_pos = self.data.qpos[slot.qpos_adr : slot.qpos_adr + 3]
-        d_vel = self.data.qvel[slot.qvel_adr : slot.qvel_adr + 3]
+        curr_dist_3d = 0.0 if kamikaze_hit else float(np.linalg.norm(d_pos - cfg.EMDEN_IMPACT_CENTER))
+        self.min_dist_3d = min(self.min_dist_3d, curr_dist_3d)
 
-        # Avoid reading standby teleport distance (120m) when a breach occurs
-        if breached:
-            curr_dist = cfg.DEFENSE_PERIMETER_M
-        else:
-            curr_dist = math.hypot(float(d_pos[0]), float(d_pos[1]))
-        self.min_dist = min(self.min_dist, curr_dist)
-
-        progress = self.prev_dist - curr_dist
-        vt_now = float(np.dot(d_vel, self._last_et))
-        lateral_jink = abs(vt_now - self.prev_vt)
-        aim_threat = float(obs[8])
-
+        # Committed 3D kamikaze shaping (zero loiter farming; timing out punished harder than dying)
+        progress_3d = self.prev_dist_3d - curr_dist_3d
         reward = (
-            2.4 * progress
-            + 0.08 * min(lateral_jink, 4.0) * max(0.0, aim_threat)
-            - 0.06
-            - 0.02 * float(np.sum((a - self.prev_action) ** 2))
+            3.2 * progress_3d
+            - 0.08
+            - 0.015 * float(np.sum((a - self.prev_action) ** 2))
         )
 
-        if (not breached) and curr_dist > (cfg.ARENA_RADIUS_M - 1.0):
-            reward -= 0.4
+        # Small evasion bonus ONLY when actively closing in under fire
+        if progress_3d > 0.03 and shots_at_me > 0:
+            reward += 0.30
+
+        # Encourage dropping altitude as horizontal range closes below 6m so it dives into Emden
+        horiz_r = math.hypot(float(d_pos[0]), float(d_pos[1]))
+        if (not kamikaze_hit) and horiz_r < 6.0 and float(d_pos[2]) > 2.2:
+            reward -= 0.15 * (float(d_pos[2]) - 2.2)
 
         terminated = False
         truncated = False
         info: Dict[str, Any] = {
-            "breached": breached,
+            "kamikaze_hit": kamikaze_hit,
             "killed": killed,
-            "min_dist": self.min_dist,
+            "min_dist": self.min_dist_3d,
             "shots_dodged": shots_at_me,
         }
 
-        if breached:
-            reward += 140.0
+        if kamikaze_hit:
+            speed_bonus = 40.0 * max(0.0, 1.0 - (self.step_count / float(self.max_steps)))
+            reward += 250.0 + speed_bonus
             terminated = True
         elif killed:
-            reward -= 100.0
+            reward -= 75.0
             terminated = True
         elif self.step_count >= self.max_steps:
-            reward -= 15.0
+            reward -= 120.0
             truncated = True
 
-        self.prev_dist = curr_dist
+        self.prev_dist_3d = curr_dist_3d
         self.prev_action = a.copy()
-        self.prev_vt = vt_now
 
         return obs, float(reward), terminated, truncated, info
