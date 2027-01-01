@@ -322,7 +322,7 @@ class ProjectileManager:
                     is_airburst = False
                     det_pos = closest
                     break
-                if age > 0.025 and d_sq <= prox_r_sq:
+                if age >= cfg.PROX_ARM_TIME_S and d_sq <= prox_r_sq:
                     struck_id = did
                     is_airburst = True
                     det_pos = closest

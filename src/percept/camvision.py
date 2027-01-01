@@ -340,6 +340,7 @@ class OpticalTracker:
         wind_comp_on: Optional[bool] = None,
         emden_hp: int = cfg.EMDEN_MAX_HP,
         damage_flash: float = 0.0,
+        sec_firing: bool = False,
     ) -> np.ndarray:
         img = frame_bgr.copy()
         cx, cy = int(self.cx), int(self.cy)
@@ -358,7 +359,7 @@ class OpticalTracker:
             ret_col = (60, 60, 180)
         elif reload_prog is not None:
             ret_col = (0, 190, 255)
-        elif is_primary and fsm_state in (FireControlState.FIRING, FireControlState.CIWS_TERMINAL):
+        elif (is_primary and fsm_state in (FireControlState.FIRING, FireControlState.CIWS_TERMINAL)) or sec_firing:
             ret_col = (40, 75, 255)
         elif is_primary and fsm_state == FireControlState.AMBUSH_SWAP:
             ret_col = (255, 190, 40)
@@ -417,7 +418,7 @@ class OpticalTracker:
                     lbl = f"{base_lbl} {opt.conf:.2f}" if (opt.source == "YOLO26n" and opt.conf > 0.0) else base_lbl
                     cv2.putText(img, lbl, (bx - 4, max(44, by - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, bcol, 1)
 
-            if is_primary and solution is not None and solution.valid and data is not None:
+            if (is_primary or sec_firing) and solution is not None and solution.valid and data is not None:
                 aim_proj = self.project_point(data, cam_name, solution.aim_pos)
                 if aim_proj is not None:
                     au, av = int(round(aim_proj[0])), int(round(aim_proj[1]))
@@ -466,7 +467,12 @@ class OpticalTracker:
         elif reload_prog is not None:
             mode_txt, mode_col = "RELOADING", (0, 200, 255)
         elif not is_primary:
-            mode_txt, mode_col = "STANDBY", (165, 175, 180)
+            if sec_firing:
+                mode_txt, mode_col = "DUAL FIRE", (45, 90, 255)
+            elif track is not None:
+                mode_txt, mode_col = "REAR TRK", (0, 205, 255)
+            else:
+                mode_txt, mode_col = "STANDBY", (165, 175, 180)
         elif fsm_state is not None:
             mode_txt = fsm_state.value
             color_map = {
@@ -495,7 +501,8 @@ class OpticalTracker:
         cv2.addWeighted(overlay, 0.72, img, 0.28, 0, img)
 
         ammo_str = f" {ammo:02d}/{cfg.POD_MAG_CAPACITY}" if ammo is not None else ""
-        pod_label = f"W{pod_num} {'PRI' if is_primary else 'SEC'} |{ammo_str}"
+        pod_role = "PRI" if is_primary else ("DUAL" if sec_firing else "SEC")
+        pod_label = f"W{pod_num} {pod_role} |{ammo_str}"
         cv2.putText(img, pod_label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 238, 235), 1)
         cv2.putText(img, mode_txt, (self.w - 134, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.46, mode_col, 2)
 
@@ -508,7 +515,8 @@ class OpticalTracker:
         elev_deg = pitch_deg + math.degrees(
             cfg.WING1_ZERO_ELEV_RAD if pod_num == 1 else cfg.WING2_ZERO_ELEV_RAD
         )
-        if track is not None and is_primary and solution is not None and solution.valid and emden_hp > 0:
+        if track is not None and (is_primary or sec_firing) and solution is not None and solution.valid and emden_hp > 0:
+            err_show = turret.boresight_err_deg if is_primary else turret.sec_boresight_err_deg
             w_tag = (
                 f"W:{solution.wind_drift_m:.1f}m"
                 if solution.wind_comp_active
@@ -516,7 +524,7 @@ class OpticalTracker:
             )
             footer = (
                 f"T{track.track_id} R:{track.range_m:4.1f}m TOF:{solution.tof_s:.2f}s "
-                f"{w_tag} ERR:{turret.boresight_err_deg:3.1f}d"
+                f"{w_tag} ERR:{err_show:3.1f}d"
             )
         else:
             footer = f"AZ:{math.degrees(turret.yaw_rad):+6.1f}d  EL:{elev_deg:+5.1f}d"
@@ -586,11 +594,13 @@ class OpticalTracker:
                     cv2.circle(panel, (px, py), int(4 + 18 * u), (80, 220, 255), 1)
 
         active_az = turret.yaw_rad if turret.active_pod == 1 else (turret.yaw_rad + math.pi)
+        rear_az = active_az + math.pi
         half_fov = math.radians(cfg.OPTICAL_FOV_DEG * 0.5)
         for ang, col, thick in (
             (active_az, (255, 195, 50) if turret.ambush_active else (60, 255, 130), 2),
             (active_az - half_fov, (25, 120, 65), 1),
             (active_az + half_fov, (25, 120, 65), 1),
+            (rear_az, (45, 125, 145), 1),
         ):
             ex = int(c + max_r_px * math.cos(ang))
             ey = int(c - max_r_px * math.sin(ang))

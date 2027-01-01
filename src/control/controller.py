@@ -26,10 +26,11 @@ class TurretState:
     boresight_err_deg: float
     on_target: bool
     ambush_active: bool = False
+    sec_boresight_err_deg: float = 180.0
 
 
 class TurretController:
-    """Crisp 3-DOF C-UAS turret controller with damped feedforward & shortest-path front-ambush swaps."""
+    """Crisp 3-DOF C-UAS turret controller with damped feedforward & independent dual-pod rear engagement."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData):
         self.model = model
@@ -141,7 +142,6 @@ class TurretController:
         w_max = cfg.MAX_YAW_RATE
         d_ccw = (target_az - pod_az) % (2.0 * math.pi)
         d_cw = (pod_az - target_az) % (2.0 * math.pi)
-
         v_ccw = w_max - target_omega
         v_cw = w_max + target_omega
         t_ccw = (d_ccw / v_ccw) if v_ccw > 0.6 else 99.0
@@ -154,7 +154,6 @@ class TurretController:
         target_omega: float,
         pod_ready: Optional[Dict[int, bool]] = None,
     ) -> bool:
-        """Hands off to the opposite pod via shortest angular path to meet a fast crosser head-on."""
         if self.ambush_active or (sim_time - self.last_ambush_t) < cfg.AMBUSH_SWAP_COOLDOWN_S:
             return False
         other = 3 - self.active_pod
@@ -163,7 +162,7 @@ class TurretController:
 
         self.active_pod = other
         self.ambush_active = True
-        self.ambush_until = sim_time + 0.55
+        self.ambush_until = sim_time + 0.50
         self.last_ambush_t = sim_time
         return True
 
@@ -200,7 +199,6 @@ class TurretController:
             if d2 * target_omega > 0.0 and abs(d2) > math.radians(38.0):
                 tti2 += 0.10
 
-        # Strong hysteresis eliminates pod chatter on targets near +/- 90 deg
         hyst_s = 0.12
         if self.active_pod == 1:
             if tti2 + hyst_s < tti1:
@@ -237,6 +235,7 @@ class TurretController:
             boresight_err_deg=180.0,
             on_target=False,
             ambush_active=False,
+            sec_boresight_err_deg=180.0,
         )
 
     def step_manual(
@@ -301,6 +300,7 @@ class TurretController:
             boresight_err_deg=bs_err,
             on_target=(bs_err <= cfg.FIRE_AIM_TOL_DEG),
             ambush_active=False,
+            sec_boresight_err_deg=180.0,
         )
 
     def step(
@@ -333,6 +333,8 @@ class TurretController:
         r1_busy = bool(pod_reloading and pod_reloading.get(1, False))
         r2_busy = bool(pod_reloading and pod_reloading.get(2, False))
         ff_yaw_vel = 0.0
+        sec_bs_err = 180.0
+        sec_sector_rad = math.radians(cfg.DUAL_POD_SECTOR_DEG)
 
         if primary_pos is None:
             self.ambush_active = False
@@ -357,7 +359,6 @@ class TurretController:
             trim_yaw = float(np.clip(optical_trim_yaw, -0.04, 0.04))
             trim_pitch = float(np.clip(optical_trim_pitch, -0.04, 0.04))
 
-            # Always take shortest angular path — never spin 250 deg the wrong way
             yaw_delta = wrap_angle(base_yaw - cur_yaw) + trim_yaw
             if self.ambush_active and (abs(yaw_delta) < math.radians(10.0) or sim_time >= self.ambush_until):
                 self.ambush_active = False
@@ -373,8 +374,9 @@ class TurretController:
                 des_p2 = p2_reload_q if r2_busy else p2_ready_q
                 if (not r2_busy) and secondary_pos is not None:
                     az2 = math.atan2(float(secondary_pos[1]), float(secondary_pos[0]))
-                    if abs(wrap_angle(az2 - (cur_yaw + math.pi))) < math.radians(24.0):
+                    if abs(wrap_angle(az2 - (cur_yaw + math.pi))) < sec_sector_rad:
                         des_p2 = self._solve_pod_pitch(secondary_pos, 2)
+                        sec_bs_err = self._compute_boresight_err(secondary_pos, 2)
                 pitch_err = des_p1 - cur_p1
             else:
                 des_p2 = (
@@ -385,17 +387,17 @@ class TurretController:
                 des_p1 = p1_reload_q if r1_busy else p1_ready_q
                 if (not r1_busy) and secondary_pos is not None:
                     az2 = math.atan2(float(secondary_pos[1]), float(secondary_pos[0]))
-                    if abs(wrap_angle(az2 - cur_yaw)) < math.radians(24.0):
+                    if abs(wrap_angle(az2 - cur_yaw)) < sec_sector_rad:
                         des_p1 = self._solve_pod_pitch(secondary_pos, 1)
+                        sec_bs_err = self._compute_boresight_err(secondary_pos, 1)
                 pitch_err = des_p2 - cur_p2
 
             yaw_err = yaw_delta
             boresight_err_deg = self._compute_boresight_err(primary_pos, pod)
             on_target = (boresight_err_deg <= cfg.FIRE_AIM_TOL_DEG) and (not self.ambush_active)
 
-            # Damped velocity feedforward eliminates lag on orbiters without overshoot
-            if (not self.ambush_active) and abs(yaw_err) < math.radians(16.0):
-                ff_yaw_vel = float(np.clip(0.75 * target_omega, -cfg.MAX_YAW_RATE * 0.8, cfg.MAX_YAW_RATE * 0.8))
+            if (not self.ambush_active) and abs(yaw_err) < math.radians(18.0):
+                ff_yaw_vel = float(np.clip(0.80 * target_omega, -cfg.MAX_YAW_RATE * 0.85, cfg.MAX_YAW_RATE * 0.85))
 
         max_dy = cfg.MAX_YAW_RATE * dt
         max_dp = cfg.MAX_PITCH_RATE * dt
@@ -415,4 +417,5 @@ class TurretController:
             boresight_err_deg=boresight_err_deg,
             on_target=on_target,
             ambush_active=self.ambush_active,
+            sec_boresight_err_deg=sec_bs_err,
         )

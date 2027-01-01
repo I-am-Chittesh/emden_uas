@@ -126,6 +126,7 @@ class BallisticSolver:
         drag_k: float = 0.0,
         compensate_wind: bool = True,
         target_acc: Optional[np.ndarray] = None,
+        ciws_margin_deg: float = 0.0,
     ) -> BallisticSolution:
         p0 = np.asarray(muzzle_pos, dtype=np.float64)
         pt = np.asarray(target_pos, dtype=np.float64)
@@ -141,7 +142,7 @@ class BallisticSolver:
         a = -0.5 * self.g
 
         dist = float(np.linalg.norm(r))
-        if dist < 0.8 or dist > cfg.MAX_INTERCEPT_RANGE_M:
+        if dist < 0.45 or dist > cfg.MAX_INTERCEPT_RANGE_M:
             return BallisticSolution(
                 valid=False,
                 in_envelope=False,
@@ -199,12 +200,15 @@ class BallisticSolver:
         vac_vec = aim_vac - p0
         vac_dir = vac_vec / max(float(np.linalg.norm(vac_vec)), 1e-6)
 
+        max_el = self.max_elev_deg + (ciws_margin_deg if dist < 8.0 else 0.0)
+        min_z = 0.12 if dist < 4.5 else 0.25
+
         if drag_k <= 1e-9:
             los_dir = r / max(dist, 1e-6)
             lead_deg = math.degrees(math.acos(float(np.clip(np.dot(los_dir, vac_dir), -1.0, 1.0))))
             horiz = math.hypot(float(vac_dir[0]), float(vac_dir[1]))
             aim_elev_deg = math.degrees(math.atan2(float(vac_dir[2]), max(horiz, 1e-6)))
-            in_env = (self.min_elev_deg <= aim_elev_deg <= self.max_elev_deg) and (intercept_vac[2] > 0.25)
+            in_env = (self.min_elev_deg <= aim_elev_deg <= max_el) and (intercept_vac[2] > min_z)
             return BallisticSolution(
                 valid=True,
                 in_envelope=in_env,
@@ -244,13 +248,13 @@ class BallisticSolver:
             vrx, vry, vrz = evx - vtx, evy - vty, evz - vtz
             vr_sq = vrx * vrx + vry * vry + vrz * vrz
             dt_corr = (errx * vrx + erry * vry + errz * vrz) / max(vr_sq, 1.0)
-            t = max(0.01, min(cfg.MAX_TOF_S, t + dt_corr))
+            t = max(0.008, min(cfg.MAX_TOF_S, t + dt_corr))
 
             epx = errx - vrx * dt_corr
             epy = erry - vry * dt_corr
             epz = errz - vrz * dt_corr
             traveled = math.sqrt((ex - p0x) ** 2 + (ey - p0y) ** 2 + (ez - p0z) ** 2)
-            inv_l = 1.0 / max(traveled, 0.5)
+            inv_l = 1.0 / max(traveled, 0.35)
 
             ux += epx * inv_l
             uy += epy * inv_l
@@ -263,7 +267,7 @@ class BallisticSolver:
 
         launch_dir = np.array([ux, uy, uz], dtype=np.float64)
         intercept_pos, _ = _predict_target_singer(pt, vt, at, t)
-        dist_int = max(float(np.linalg.norm(intercept_pos - p0)), 0.5)
+        dist_int = max(float(np.linalg.norm(intercept_pos - p0)), 0.35)
         aim_pos = p0 + launch_dir * dist_int
 
         wind_drift_m = 0.0
@@ -281,7 +285,7 @@ class BallisticSolver:
         lead_deg = math.degrees(math.acos(float(np.clip(np.dot(los_dir, launch_dir), -1.0, 1.0))))
         horiz = math.hypot(ux, uy)
         aim_elev_deg = math.degrees(math.atan2(uz, max(horiz, 1e-6)))
-        in_env = (self.min_elev_deg <= aim_elev_deg <= self.max_elev_deg) and (intercept_pos[2] > 0.25)
+        in_env = (self.min_elev_deg <= aim_elev_deg <= max_el) and (intercept_pos[2] > min_z)
 
         return BallisticSolution(
             valid=True,
@@ -339,7 +343,7 @@ class BallisticSolver:
 
 
 class FireControlFSM:
-    """State machine with AUTO/HOTL/RWS doctrines, 4-round C-RAM bursts, and CIWS Terminal escalation."""
+    """State machine with AUTO/HOTL/RWS doctrines, 4-round bursts, and dynamic-cone CIWS Terminal fire."""
 
     def __init__(self, doctrine: EngagementDoctrine = EngagementDoctrine.AUTO):
         self.doctrine = doctrine
@@ -413,6 +417,7 @@ class FireControlFSM:
         is_swapping_pod: bool = False,
         system_offline: bool = False,
         ciws_active: bool = False,
+        target_range_m: float = 20.0,
     ) -> Tuple[FireControlState, bool]:
         if system_offline:
             self.state = FireControlState.SYS_OFFLINE
@@ -454,7 +459,13 @@ class FireControlFSM:
             self.converged_since = None
             return self.state, False
 
-        aim_tol = cfg.CIWS_AIM_TOL_DEG if ciws_active else cfg.FIRE_AIM_TOL_DEG
+        # Dynamic geometric aim tolerance: inside close range, the 0.58m proximity sphere covers a wider cone
+        if ciws_active:
+            prox_cone_deg = math.degrees(math.atan2(cfg.PROX_FUZE_RADIUS_M * 0.72, max(target_range_m, 1.0)))
+            aim_tol = min(cfg.CIWS_MAX_AIM_TOL_DEG, max(cfg.CIWS_AIM_TOL_DEG, prox_cone_deg))
+        else:
+            aim_tol = cfg.FIRE_AIM_TOL_DEG
+
         if kf_hits < cfg.FIRE_MIN_KF_HITS or boresight_err_deg > aim_tol:
             self.state = FireControlState.OPTICAL_LOCK
             self.converged_since = None
@@ -482,7 +493,6 @@ class FireControlFSM:
                 self.state = FireControlState.AUTH_REQ
                 return self.state, False
 
-        # Close-In Terminal Defense (CIWS) bypasses burst pauses to stop high-speed kamikaze dives
         if ciws_active:
             self.state = FireControlState.CIWS_TERMINAL
             return self.state, True

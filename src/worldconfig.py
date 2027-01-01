@@ -42,7 +42,6 @@ PIN2_POS = np.array([-0.07004, -0.00039, 0.27116], dtype=np.float64)
 WING1_ZERO_ELEV_RAD = math.radians(23.0)
 WING2_ZERO_ELEV_RAD = math.radians(22.0)
 
-# Crisp, critically damped high-speed servo gains (numerically stable at dt=0.002s)
 KP_YAW = 110.0
 KD_YAW = 6.4
 KP_PITCH = 40.0
@@ -75,7 +74,7 @@ RADAR_UPDATE_HZ = 25.0
 RADAR_POS_NOISE_STD_M = 0.14
 RADAR_MISS_PROB = 0.04
 
-# 2-Model Interacting Multiple Model (IMM) Kalman Filter (CV Cruise + High-G Singer Maneuver)
+# 2-Model Interacting Multiple Model (IMM) Kalman Filter
 KF_PROCESS_ACCEL_STD = 3.0
 KF_ACC_TAU_S = 0.85
 IMM_CV_TAU_S = 0.12
@@ -89,6 +88,7 @@ KF_CONFIRM_HITS = 2
 OPTICAL_FOV_DEG = 35.0
 OPTICAL_LOCK_PX_THRESH = 48.0
 OPTICAL_COAST_S = 0.35
+OPTICAL_TERMINAL_OVERRIDE_M = 5.5   # Inside 5.5m, confirmed hostiles stay cleared for radar CIWS
 
 YOLO_IMGSZ = 416
 YOLO_CONF_THRESH = 0.30
@@ -118,21 +118,27 @@ CIWS_FIRE_RATE_HZ = 16.0
 PROJ_LIFETIME_S = 1.2
 PROJ_SPREAD_RAD = 0.0026
 CIWS_MAX_BRACKET_SPREAD_RAD = 0.010
-DRONE_HIT_RADIUS_M = 0.38      # Direct kinetic hull hit
-PROX_FUZE_RADIUS_M = 0.58      # RF proximity-fuzed airburst lethal radius
+DRONE_HIT_RADIUS_M = 0.38
+PROX_FUZE_RADIUS_M = 0.58
+PROX_ARM_TIME_S = 0.008             # Arms ~0.90m past turret center (eliminates 2.5m blind zone)
 DRONE_CENTER_Z_OFFSET = 0.05
 RECOIL_PITCH_KICK_RADS = 0.035
 
 FIRE_MIN_KF_HITS = 3
 FIRE_AIM_TOL_DEG = 2.8
-CIWS_AIM_TOL_DEG = 3.8
+CIWS_AIM_TOL_DEG = 4.2
+CIWS_MAX_AIM_TOL_DEG = 8.5          # Dynamic geometric expansion inside close proximity cone
 FIRE_HOLD_TIME_S = 0.03
 
-# Two-Tier Engagement: Precision Bursts vs CIWS Terminal Defense
+# Two-Tier Engagement + Simultaneous Dual-Pod Rear-Sector Defense
 BURST_MAX_ROUNDS = 4
 BURST_COOLDOWN_S = 0.12
 CIWS_RANGE_THRESH_M = 11.5
 CIWS_CLOSING_THRESH_MPS = 6.0
+CIWS_ELEV_STOP_MARGIN_DEG = 9.0     # Allows airburst shots at 31.5 deg physical stop for close divers
+DUAL_POD_SECTOR_DEG = 26.0          # Rear pod tracks & fires simultaneously at targets in rear sector
+DUAL_POD_AIM_TOL_DEG = 3.5
+
 AMBUSH_MAX_CONSEC_BURSTS = 3
 AMBUSH_SWAP_COOLDOWN_S = 1.40
 AMBUSH_CROSSING_RATE_RADS = 0.45
