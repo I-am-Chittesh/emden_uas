@@ -6,3 +6,4 @@ trainingmodels/
 # Phase 4 datasets, runs & base checkpoints
 datasets/
 yolo26n.pt
+runs/
