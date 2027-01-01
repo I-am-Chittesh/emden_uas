@@ -43,22 +43,22 @@ class HitEvent:
     range_m: float
     hit_pos: np.ndarray
     tof_s: float
+    airburst: bool = False
 
 
-def _point_to_segment_dist_sq(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+def _point_to_segment_dist_sq(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> Tuple[float, np.ndarray]:
     ab = b - a
     ab_len_sq = float(np.dot(ab, ab))
     if ab_len_sq < 1e-12:
         diff = p - a
-        return float(np.dot(diff, diff))
+        return float(np.dot(diff, diff)), a.copy()
     t = float(np.clip(np.dot(p - a, ab) / ab_len_sq, 0.0, 1.0))
     closest = a + t * ab
     diff = p - closest
-    return float(np.dot(diff, diff))
+    return float(np.dot(diff, diff)), closest
 
 
 def _quat_from_z(z_dir: np.ndarray) -> np.ndarray:
-    """Quaternion aligning local +Z (capsule axis) with world vector z_dir."""
     z = z_dir / max(float(np.linalg.norm(z_dir)), 1e-9)
     up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     dot = float(np.clip(np.dot(up, z), -1.0, 1.0))
@@ -74,7 +74,7 @@ def _quat_from_z(z_dir: np.ndarray) -> np.ndarray:
 
 
 class ProjectileManager:
-    """6x6 (36-tube) dual-pod kinetic launcher with wind/drag physics & swept hit detection."""
+    """6x6 dual-pod launcher with aerodynamic wind/drag, CIWS bracketing, and RF proximity airbursts."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, seed: int = 101):
         self.model = model
@@ -199,11 +199,12 @@ class ProjectileManager:
         fwd /= max(float(np.linalg.norm(fwd)), 1e-9)
         return tube_pos, fwd
 
-    def can_fire(self, pod: int, sim_time: float) -> bool:
+    def can_fire(self, pod: int, sim_time: float, fire_rate_hz: Optional[float] = None) -> bool:
+        interval = (1.0 / fire_rate_hz) if (fire_rate_hz is not None and fire_rate_hz > 0.0) else self.min_fire_interval
         return (
             (not self.reloading[pod])
             and self.ammo[pod] > 0
-            and (sim_time - self.last_fire_time[pod]) >= self.min_fire_interval
+            and (sim_time - self.last_fire_time[pod]) >= interval
         )
 
     def fire(
@@ -211,8 +212,10 @@ class ProjectileManager:
         pod: int,
         sim_time: float,
         target_id: Optional[int] = None,
+        spread_rad: Optional[float] = None,
+        fire_rate_hz: Optional[float] = None,
     ) -> Optional[FireEvent]:
-        if not self.can_fire(pod, sim_time) or not self.slots:
+        if not self.can_fire(pod, sim_time, fire_rate_hz=fire_rate_hz) or not self.slots:
             return None
 
         slot = next((s for s in self.slots if not s.active), None)
@@ -223,8 +226,9 @@ class ProjectileManager:
         row, col = tube_idx // cfg.POD_COLS, tube_idx % cfg.POD_COLS
         tube_pos, boresight = self.get_tube_pose(pod, tube_idx)
 
-        if cfg.PROJ_SPREAD_RAD > 0.0:
-            jitter = self.rng.normal(0.0, cfg.PROJ_SPREAD_RAD, size=3)
+        use_spread = cfg.PROJ_SPREAD_RAD if spread_rad is None else float(spread_rad)
+        if use_spread > 0.0:
+            jitter = self.rng.normal(0.0, use_spread, size=3)
             launch_dir = boresight + jitter
             launch_dir /= max(float(np.linalg.norm(launch_dir)), 1e-9)
         else:
@@ -270,7 +274,6 @@ class ProjectileManager:
         wind_vel: np.ndarray,
         drag_k: float = cfg.PROJ_DRAG_K,
     ) -> None:
-        """Applies quadratic drag + 3D crosswind force to all airborne projectiles before mj_step."""
         if drag_k <= 0.0:
             for slot in self.slots:
                 self.data.xfrc_applied[slot.body_id, :] = 0.0
@@ -293,10 +296,11 @@ class ProjectileManager:
             self.data.xfrc_applied[slot.body_id, 3:] = 0.0
 
     def step_and_check_hits(self, sim_time: float, swarm) -> List[HitEvent]:
-        """Runs continuous swept segment-to-sphere hit detection against all active drones."""
+        """Swept direct-impact + RF proximity-fuzed AHEAD airburst detonation check."""
         hits: List[HitEvent] = []
         active_drones = swarm.get_active_positions()
-        hit_r_sq = cfg.DRONE_HIT_RADIUS_M ** 2
+        direct_r_sq = cfg.DRONE_HIT_RADIUS_M ** 2
+        prox_r_sq = cfg.PROX_FUZE_RADIUS_M ** 2
 
         for slot in self.slots:
             if not slot.active:
@@ -307,27 +311,40 @@ class ProjectileManager:
             age = sim_time - slot.launch_time
 
             struck_id = None
+            is_airburst = False
+            det_pos = curr_pos
+
             for did, dpos in active_drones.items():
                 center = dpos + np.array([0.0, 0.0, cfg.DRONE_CENTER_Z_OFFSET], dtype=np.float64)
-                if _point_to_segment_dist_sq(center, slot.prev_pos, curr_pos) <= hit_r_sq:
+                d_sq, closest = _point_to_segment_dist_sq(center, slot.prev_pos, curr_pos)
+                if d_sq <= direct_r_sq:
                     struck_id = did
+                    is_airburst = False
+                    det_pos = closest
+                    break
+                if age > 0.025 and d_sq <= prox_r_sq:
+                    struck_id = did
+                    is_airburst = True
+                    det_pos = closest
                     break
 
             if struck_id is not None:
                 proj_vel = self.data.qvel[va : va + 3].copy()
-                impulse = slot.mass * proj_vel * 2.8
+                mult = 2.0 if is_airburst else 2.8
+                impulse = slot.mass * proj_vel * mult
                 swarm.neutralize(struck_id, impulse=impulse)
                 del active_drones[struck_id]
 
-                rng_m = float(np.linalg.norm(curr_pos - slot.launch_pos))
+                rng_m = float(np.linalg.norm(det_pos - slot.launch_pos))
                 hits.append(
                     HitEvent(
                         sim_time=sim_time,
                         drone_id=struck_id,
                         pod=slot.pod,
                         range_m=rng_m,
-                        hit_pos=curr_pos.copy(),
+                        hit_pos=det_pos.copy(),
                         tof_s=age,
+                        airburst=is_airburst,
                     )
                 )
                 self.total_hits += 1
@@ -342,7 +359,6 @@ class ProjectileManager:
                 self._park_slot(slot)
                 continue
 
-            # Keep capsule visually aligned along its curved velocity vector
             vel = self.data.qvel[va : va + 3]
             if float(np.dot(vel, vel)) > 1.0:
                 self.data.qpos[qa + 3 : qa + 7] = _quat_from_z(vel)

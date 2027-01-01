@@ -24,6 +24,7 @@ class FireControlState(Enum):
     LEAD_CONVERGED = "LEAD LOCKED"
     AUTH_REQ = "AUTH REQ"
     FIRING = "ENGAGING"
+    CIWS_TERMINAL = "CIWS TERM"
     BURST_PAUSE = "BURST WAIT"
     AMBUSH_SWAP = "AMBUSH SWAP"
     MANUAL_RWS = "RWS MANUAL"
@@ -103,7 +104,7 @@ def _rollout_rk2(
 
 
 class BallisticSolver:
-    """Gravity-, crosswind/drag-, and target-acceleration-compensated 3D ballistic lead solver."""
+    """Gravity-, crosswind/drag-, and IMM-acceleration-compensated 3D ballistic lead solver."""
 
     def __init__(
         self,
@@ -338,7 +339,7 @@ class BallisticSolver:
 
 
 class FireControlFSM:
-    """State machine with AUTO/HOTL/RWS doctrines, 4-round C-RAM bursts, and ambush-swap gating."""
+    """State machine with AUTO/HOTL/RWS doctrines, 4-round C-RAM bursts, and CIWS Terminal escalation."""
 
     def __init__(self, doctrine: EngagementDoctrine = EngagementDoctrine.AUTO):
         self.doctrine = doctrine
@@ -411,6 +412,7 @@ class FireControlFSM:
         target_id: Optional[int] = None,
         is_swapping_pod: bool = False,
         system_offline: bool = False,
+        ciws_active: bool = False,
     ) -> Tuple[FireControlState, bool]:
         if system_offline:
             self.state = FireControlState.SYS_OFFLINE
@@ -452,7 +454,8 @@ class FireControlFSM:
             self.converged_since = None
             return self.state, False
 
-        if kf_hits < cfg.FIRE_MIN_KF_HITS or boresight_err_deg > cfg.FIRE_AIM_TOL_DEG:
+        aim_tol = cfg.CIWS_AIM_TOL_DEG if ciws_active else cfg.FIRE_AIM_TOL_DEG
+        if kf_hits < cfg.FIRE_MIN_KF_HITS or boresight_err_deg > aim_tol:
             self.state = FireControlState.OPTICAL_LOCK
             self.converged_since = None
             return self.state, False
@@ -460,7 +463,8 @@ class FireControlFSM:
         if self.converged_since is None:
             self.converged_since = sim_time
 
-        if (sim_time - self.converged_since) < cfg.FIRE_HOLD_TIME_S:
+        hold_req = 0.0 if ciws_active else cfg.FIRE_HOLD_TIME_S
+        if (sim_time - self.converged_since) < hold_req:
             self.state = FireControlState.LEAD_CONVERGED
             return self.state, False
 
@@ -478,7 +482,11 @@ class FireControlFSM:
                 self.state = FireControlState.AUTH_REQ
                 return self.state, False
 
-        # Never delay firing on a newly acquired priority target
+        # Close-In Terminal Defense (CIWS) bypasses burst pauses to stop high-speed kamikaze dives
+        if ciws_active:
+            self.state = FireControlState.CIWS_TERMINAL
+            return self.state, True
+
         if target_id is not None and self._burst_target_id is not None and target_id != self._burst_target_id:
             self.reset_bursts()
 

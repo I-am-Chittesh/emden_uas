@@ -11,7 +11,7 @@ WORLD_XML = str(PROJECT_ROOT / "assets" / "world.xml")
 # Phase 4 & 5 paths
 DATASETS_DIR = PROJECT_ROOT / "datasets"
 MODELS_DIR = PROJECT_ROOT / "trainingmodels"
-RESULTS_DIR = PROJECT_ROOT / "bechresults"
+RESULTS_DIR = PROJECT_ROOT / "benchresults"
 YOLO_ONNX_PATH = str(MODELS_DIR / "yolo26n_uas.onnx")
 RL_RED_ONNX_PATH = str(MODELS_DIR / "red_policy.onnx")
 
@@ -43,16 +43,16 @@ WING1_ZERO_ELEV_RAD = math.radians(23.0)
 WING2_ZERO_ELEV_RAD = math.radians(22.0)
 
 # Crisp, critically damped high-speed servo gains (numerically stable at dt=0.002s)
-KP_YAW = 105.0
-KD_YAW = 6.2
-KP_PITCH = 38.0
-KD_PITCH = 1.3
+KP_YAW = 110.0
+KD_YAW = 6.4
+KP_PITCH = 40.0
+KD_PITCH = 1.35
 
 YAW_TORQUE_LIMIT = 80.0
 PITCH_TORQUE_LIMIT = 45.0
 
-MAX_YAW_RATE = 8.5
-MAX_PITCH_RATE = 6.8
+MAX_YAW_RATE = 9.0
+MAX_PITCH_RATE = 7.0
 LIMIT_MARGIN_RAD = 0.03
 
 MAX_DRONES = 6
@@ -75,12 +75,14 @@ RADAR_UPDATE_HZ = 25.0
 RADAR_POS_NOISE_STD_M = 0.14
 RADAR_MISS_PROB = 0.04
 
-# Tuned 9-State Singer Constant-Acceleration Kalman Filter (low jitter, sharp curve lead)
+# 2-Model Interacting Multiple Model (IMM) Kalman Filter (CV Cruise + High-G Singer Maneuver)
 KF_PROCESS_ACCEL_STD = 3.0
-KF_JERK_STD = 2.2
 KF_ACC_TAU_S = 0.85
-KF_ACC_DEADBAND_MPS2 = 0.65
-KF_MAX_ACCEL_MPS2 = 10.0
+IMM_CV_TAU_S = 0.12
+IMM_CV_JERK_STD = 0.35
+IMM_MANEUVER_TAU_S = 0.90
+IMM_MANEUVER_JERK_STD = 9.5
+KF_MAX_ACCEL_MPS2 = 16.0
 KF_TRACK_TIMEOUT_S = 1.5
 KF_CONFIRM_HITS = 2
 
@@ -102,7 +104,8 @@ POD_MAG_CAPACITY = POD_ROWS * POD_COLS
 TUBE_PITCH_M = 0.0165
 RELOAD_TIME_S = 2.0
 
-MUZZLE_SPEED_MPS = 68.0
+# AHEAD-Style High-Velocity RF Proximity-Fuzed Munitions
+MUZZLE_SPEED_MPS = 95.0
 GRAVITY_Z = -9.81
 PROJ_DRAG_K = 0.025
 MAX_INTERCEPT_RANGE_M = 28.0
@@ -111,19 +114,25 @@ POD_MIN_ELEV_DEG = -32.0
 POD_MAX_ELEV_DEG = 31.5
 
 FIRE_RATE_HZ = 10.0
-PROJ_LIFETIME_S = 1.3
-PROJ_SPREAD_RAD = 0.0028
-DRONE_HIT_RADIUS_M = 0.38
+CIWS_FIRE_RATE_HZ = 16.0
+PROJ_LIFETIME_S = 1.2
+PROJ_SPREAD_RAD = 0.0026
+CIWS_MAX_BRACKET_SPREAD_RAD = 0.010
+DRONE_HIT_RADIUS_M = 0.38      # Direct kinetic hull hit
+PROX_FUZE_RADIUS_M = 0.58      # RF proximity-fuzed airburst lethal radius
 DRONE_CENTER_Z_OFFSET = 0.05
-RECOIL_PITCH_KICK_RADS = 0.04
+RECOIL_PITCH_KICK_RADS = 0.035
 
 FIRE_MIN_KF_HITS = 3
 FIRE_AIM_TOL_DEG = 2.8
+CIWS_AIM_TOL_DEG = 3.8
 FIRE_HOLD_TIME_S = 0.03
 
-# Decisive C-RAM Burst Discipline & Opposite-Pod Ambush
+# Two-Tier Engagement: Precision Bursts vs CIWS Terminal Defense
 BURST_MAX_ROUNDS = 4
 BURST_COOLDOWN_S = 0.12
+CIWS_RANGE_THRESH_M = 11.5
+CIWS_CLOSING_THRESH_MPS = 6.0
 AMBUSH_MAX_CONSEC_BURSTS = 3
 AMBUSH_SWAP_COOLDOWN_S = 1.40
 AMBUSH_CROSSING_RATE_RADS = 0.45

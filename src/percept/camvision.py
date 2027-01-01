@@ -358,8 +358,8 @@ class OpticalTracker:
             ret_col = (60, 60, 180)
         elif reload_prog is not None:
             ret_col = (0, 190, 255)
-        elif is_primary and fsm_state == FireControlState.FIRING:
-            ret_col = (50, 70, 255)
+        elif is_primary and fsm_state in (FireControlState.FIRING, FireControlState.CIWS_TERMINAL):
+            ret_col = (40, 75, 255)
         elif is_primary and fsm_state == FireControlState.AMBUSH_SWAP:
             ret_col = (255, 190, 40)
         elif is_primary and fsm_state in (FireControlState.AUTH_REQ, FireControlState.BURST_PAUSE):
@@ -476,6 +476,7 @@ class OpticalTracker:
                 FireControlState.LEAD_CONVERGED: (60, 255, 110),
                 FireControlState.AUTH_REQ: (0, 215, 255),
                 FireControlState.FIRING: (50, 75, 255),
+                FireControlState.CIWS_TERMINAL: (35, 100, 255),
                 FireControlState.BURST_PAUSE: (0, 210, 245),
                 FireControlState.AMBUSH_SWAP: (255, 195, 50),
                 FireControlState.MANUAL_RWS: (80, 240, 255),
@@ -500,7 +501,8 @@ class OpticalTracker:
 
         if is_primary and emden_hp > 0:
             det_col = (80, 255, 140) if opt.source == "YOLO26n" else (120, 200, 235)
-            cv2.putText(img, f"OPT:{opt.source}", (8, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.36, det_col, 1)
+            imm_s = f" | IMM-M:{int(track.maneuver_prob * 100):02d}%" if track is not None else ""
+            cv2.putText(img, f"OPT:{opt.source}{imm_s}", (8, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.35, det_col, 1)
 
         pitch_deg = math.degrees(turret.p1_rad if pod_num == 1 else turret.p2_rad)
         elev_deg = pitch_deg + math.degrees(
@@ -529,7 +531,7 @@ class OpticalTracker:
             bd_s = (80, 95, 255) if is_hit_alert else (100, 255, 130)
             cv2.rectangle(img, (cx - 125, 38), (cx + 125, 66), bg_s, -1)
             cv2.rectangle(img, (cx - 125, 38), (cx + 125, 66), bd_s, 1)
-            cv2.putText(img, splash_text, (cx - 114, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 2)
+            cv2.putText(img, splash_text, (cx - 114, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 2)
 
         return img
 
@@ -680,7 +682,6 @@ class OpticalTracker:
         bar = np.full((38, total_width, 3), (12, 16, 20), dtype=np.uint8)
         cv2.line(bar, (0, 37), (total_width, 37), (45, 85, 70), 1)
 
-        # Emden Structural Integrity (HP) Meter on far left
         hp_frac = float(np.clip(emden_hp / float(cfg.EMDEN_MAX_HP), 0.0, 1.0))
         hp_col = (60, 245, 115) if hp_frac > 0.6 else ((0, 195, 255) if hp_frac > 0.25 else (55, 65, 255))
         cv2.putText(bar, "HP", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, hp_col, 2)

@@ -47,6 +47,7 @@ class ExplosionFX:
     spark_dirs: np.ndarray
     scale: float = 1.0
     duration: float = 0.45
+    airburst: bool = False
 
 
 @dataclass
@@ -109,8 +110,8 @@ def render_3d_tactical_vfx(
     scn.ngeom = 0
 
     if show_overlays and (not system_offline) and primary_pos is not None:
-        if fsm_state == FireControlState.FIRING:
-            lcol = [1.0, 0.22, 0.15, 0.42]
+        if fsm_state in (FireControlState.FIRING, FireControlState.CIWS_TERMINAL):
+            lcol = [1.0, 0.22, 0.15, 0.44]
         elif fsm_state == FireControlState.AMBUSH_SWAP:
             lcol = [1.0, 0.72, 0.10, 0.48]
         elif fsm_state == FireControlState.AUTH_REQ:
@@ -138,12 +139,16 @@ def render_3d_tactical_vfx(
         u = (sim_t - ex.start_t) / ex.duration
         if 0.0 <= u <= 1.0:
             alpha = max(0.0, 0.88 * (1.0 - u))
-            r = ex.scale * (0.12 + 0.24 * math.sin(min(1.0, u * 1.6) * math.pi * 0.5))
-            _scn_sphere(scn, ex.pos, r * 0.55, [1.0, 0.95, 0.70, alpha])
-            _scn_sphere(scn, ex.pos, r, [1.0, 0.40, 0.06, alpha * 0.60])
+            r = ex.scale * (0.14 + 0.28 * math.sin(min(1.0, u * 1.6) * math.pi * 0.5))
+            if ex.airburst:
+                _scn_sphere(scn, ex.pos, r * 0.65, [1.0, 0.96, 0.82, alpha])
+                _scn_sphere(scn, ex.pos, r * 1.20, [0.95, 0.82, 0.55, alpha * 0.36])
+            else:
+                _scn_sphere(scn, ex.pos, r * 0.55, [1.0, 0.95, 0.70, alpha])
+                _scn_sphere(scn, ex.pos, r, [1.0, 0.40, 0.06, alpha * 0.60])
             for dvec in ex.spark_dirs:
                 sp = ex.pos + dvec * (1.5 * ex.scale * u) + np.array([0.0, 0.0, -1.6 * u * u])
-                _scn_sphere(scn, sp, 0.025 * ex.scale * (1.0 - 0.5 * u), [1.0, 0.75, 0.20, alpha])
+                _scn_sphere(scn, sp, 0.024 * ex.scale * (1.0 - 0.5 * u), [1.0, 0.78, 0.25, alpha])
 
     for sm in smokes:
         u = (sim_t - sm.start_t) / sm.duration
@@ -240,11 +245,11 @@ def main():
     img_fpv_raw = np.zeros((cfg.RENDER_H, cfg.RENDER_W, 3), dtype=np.uint8)
     frame_idx = 0
 
-    print("=== EMDEN C-UAS PHASE 4.5 | CURVED-LEAD, FRONT-AMBUSH & KAMIKAZE DAMAGE ===")
+    print("=== EMDEN C-UAS | IMM TRACKER + AHEAD AIRBURST + CIWS TERMINAL DEFENSE ===")
     print(f"Optical AI : {'YOLO26n ONNX ACTIVE' if vision.use_yolo else 'CV-BLOB'}")
     print(f"RL Red-Team: {'PPO ONNX READY ([X] to spawn)' if rl_ready else 'Not trained yet'}")
-    print("Upgrades   : 9D CA-KF Curved Lead | 3-Round C-RAM Bursts | Opposite-Pod Front Ambush | Emden HP (100%)")
-    print("Controls   : [Y] YOLO/CV | [X] RL-Boss | [P/O] Fly/Exit FPV | [N] Next Wave / Repair Turret")
+    print("GNC Stack  : 2-Model IMM (CV + High-G Singer) | 95 m/s AHEAD Airburst (0.58m) | 16 Hz CIWS Terminal")
+    print("Controls   : [Y] YOLO/CV | [X] RL-Boss | [P/O] FPV | [1/2/3] Doctrine | [K] WindComp | [N] Repair/Wave")
 
     target_frame_dt = 1.0 / 60.0
 
@@ -287,7 +292,6 @@ def main():
                     for reloaded_pod in proj_mgr.update_reloads(sim_t):
                         print(f"[t={sim_t:6.2f}s] POD W{reloaded_pod} RELOAD COMPLETE (36/36 READY)")
 
-                # Step PPO Red-Team Boss policy at 50 Hz
                 if swarm.is_rl_boss_active():
                     if rl_substep_acc % cfg.RL_CONTROL_SUBSTEPS == 0:
                         m_pos_rl, m_fwd_rl = controller.get_muzzle_pose(controller.active_pod)
@@ -309,7 +313,6 @@ def main():
                 elif swarm.is_fpv_active():
                     swarm.set_fpv_controls(0.0, 0.0, 0.0, 0.0, False, dt)
 
-                # Flight physics & real 3D kamikaze impacts on Emden's chassis
                 swarm.apply_flight_forces()
                 for imp in swarm.last_impacts:
                     total_hits_taken += 1
@@ -347,10 +350,14 @@ def main():
                     fsm.reset_bursts()
                     last_primary_id = primary.track_id if primary is not None else None
 
-                # Acceleration- & wind-compensated 3D ballistic lead solver
                 aim_pos = None
                 target_omega = 0.0
+                ciws_active = False
                 if primary is not None and (not sys_offline):
+                    ciws_active = (
+                        primary.range_m <= cfg.CIWS_RANGE_THRESH_M
+                        or primary.closing_speed_mps >= cfg.CIWS_CLOSING_THRESH_MPS
+                    )
                     px, py = float(primary.pos[0]), float(primary.pos[1])
                     target_omega = float(
                         (px * float(primary.vel[1]) - py * float(primary.vel[0])) / max(px * px + py * py, 0.5)
@@ -410,6 +417,7 @@ def main():
                     target_id=(primary.track_id if primary is not None else None),
                     is_swapping_pod=turret_state.ambush_active,
                     system_offline=sys_offline,
+                    ciws_active=ciws_active,
                 )
 
                 if (not sys_offline) and fsm.doctrine == EngagementDoctrine.RWS and rws_in is not None and rws_in.fire:
@@ -417,18 +425,25 @@ def main():
                     if should_fire:
                         fsm_state = FireControlState.FIRING
 
-                if (not sys_offline) and should_fire and proj_mgr.can_fire(active_pod, sim_t):
+                fire_rate = cfg.CIWS_FIRE_RATE_HZ if (fsm_state == FireControlState.CIWS_TERMINAL) else cfg.FIRE_RATE_HZ
+                if fsm_state == FireControlState.CIWS_TERMINAL and primary is not None:
+                    spread_rad = cfg.PROJ_SPREAD_RAD + primary.maneuver_prob * cfg.CIWS_MAX_BRACKET_SPREAD_RAD
+                else:
+                    spread_rad = cfg.PROJ_SPREAD_RAD
+
+                if (not sys_offline) and should_fire and proj_mgr.can_fire(active_pod, sim_t, fire_rate_hz=fire_rate):
                     fe = proj_mgr.fire(
                         pod=active_pod,
                         sim_time=sim_t,
                         target_id=(primary.track_id if primary is not None else None),
+                        spread_rad=spread_rad,
+                        fire_rate_hz=fire_rate,
                     )
                     if fe is not None:
                         controller.apply_recoil(active_pod)
                         flashes.append(MuzzleFlashFX(fe.tube_pos, fe.launch_dir, sim_t))
 
-                        # Track controlled 3-round bursts & trigger opposite-pod front ambush if target outruns chases
-                        if fsm.doctrine != EngagementDoctrine.RWS:
+                        if fsm.doctrine != EngagementDoctrine.RWS and (not ciws_active):
                             burst_done = fsm.notify_round_fired(
                                 sim_t, primary.track_id if primary is not None else None
                             )
@@ -444,7 +459,7 @@ def main():
                                     fsm.reset_bursts()
                                     print(
                                         f"[t={sim_t:6.2f}s] FRONT AMBUSH SWAP -> W{controller.active_pod} "
-                                        f"sweeping head-on vs T{primary.track_id} (omega={target_omega:+.2f} rad/s)"
+                                        f"vs T{primary.track_id}"
                                     )
 
                         if proj_mgr.reloading[active_pod]:
@@ -464,19 +479,21 @@ def main():
                         tag = "FPV-T5"
                     else:
                         tag = f"T{h.drone_id}"
-                    splash_text = f"SPLASH {tag} | {h.range_m:.1f}m"
+                    mode_tag = "AIRBURST" if h.airburst else "DIRECT"
+                    splash_text = f"SPLASH {tag} ({'AB' if h.airburst else 'HIT'}) {h.range_m:.1f}m"
                     splash_until = float(data.time) + 1.8
-                    sparks = vfx_rng.normal(0.0, 1.0, size=(6, 3))
+                    sparks = vfx_rng.normal(0.0, 1.0, size=(7, 3))
                     sparks /= np.linalg.norm(sparks, axis=1, keepdims=True)
-                    explosions.append(ExplosionFX(h.hit_pos.copy(), float(data.time), sparks))
+                    explosions.append(
+                        ExplosionFX(h.hit_pos.copy(), float(data.time), sparks, airburst=h.airburst)
+                    )
                     if forced_target_id == h.drone_id:
                         forced_target_id = None
                     print(
-                        f"[t={h.sim_time:6.2f}s] SPLASH! {tag} DOWN by W{h.pod} "
+                        f"[t={h.sim_time:6.2f}s] SPLASH [{mode_tag}]! {tag} DOWN by W{h.pod} "
                         f"at {h.range_m:.1f}m (TOF {h.tof_s:.2f}s) | Rds:{proj_mgr.total_fired}"
                     )
 
-                # Smoke trails on falling drones & burning smoke on damaged/destroyed Emden
                 if (float(data.time) - last_smoke_t) >= 0.06:
                     last_smoke_t = float(data.time)
                     for fpos in swarm.get_falling_positions():
@@ -686,7 +703,9 @@ def main():
 
                 if emden_hp <= 0:
                     rwr = "CLEAR"
-                elif fpv_incoming or (is_fpv_pri and fsm_state == FireControlState.FIRING):
+                elif fpv_incoming or (
+                    is_fpv_pri and fsm_state in (FireControlState.FIRING, FireControlState.CIWS_TERMINAL)
+                ):
                     rwr = "INCOMING"
                 elif is_fpv_pri and (
                     optical_confirmed
