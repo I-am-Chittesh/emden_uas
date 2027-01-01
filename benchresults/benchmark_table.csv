@@ -1,0 +1,9 @@
+name,episodes,kill_rate_pct,survival_pct,avg_hp_end,hit_efficiency_pct,rounds_per_kill,avg_kill_range_m,aps_kills,dual_kills,direct_hits_taken,kf_err_m,radar_err_m,boresight_err_deg,opt_lock_pct,yolo_conf,yolo_ms
+Raw LOS (No Lead),8,96.9,100.0,100.0,3.5,28.3,10.06,0,8,0,0.135,0.257,18.78,78.7,0.0,0.0
+RK2 Wind-Comp OFF,8,93.8,100.0,91.2,21.9,4.6,10.15,0,6,2,0.142,0.246,37.22,39.5,0.0,0.0
+Full Stack (Wave 1),8,96.9,100.0,95.6,21.7,4.6,9.86,0,5,1,0.137,0.256,40.16,40.5,0.0,0.0
+Full Stack (Wave 2),8,90.0,100.0,82.5,20.2,4.9,9.19,0,13,4,0.144,0.268,46.71,39.0,0.0,0.0
+Saturation (Wave 3),8,83.3,100.0,65.0,19.0,5.2,8.53,0,14,8,0.144,0.262,39.54,39.7,0.0,0.0
+PPO Kamikaze RL-BOSS,8,100.0,100.0,100.0,33.3,3.0,8.57,8,0,0,0.32,0.404,25.85,68.9,0.0,0.0
+Optical: CV-BLOB,2,100.0,100.0,100.0,13.1,7.6,9.88,0,2,0,0.151,0.257,31.23,53.2,0.0,0.0
+Optical: YOLO26n ONNX,2,100.0,100.0,100.0,12.9,7.8,9.96,0,2,0,0.15,0.262,31.76,48.4,0.875,13.02
