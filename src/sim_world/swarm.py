@@ -61,6 +61,15 @@ class DroneSlot:
 
 
 @dataclass
+class ImpactEvent:
+    drone_id: int
+    impact_pos: np.ndarray
+    impact_vel: np.ndarray
+    pattern: FlightPattern
+    damage: int
+
+
+@dataclass
 class FPVTelemetry:
     active: bool
     neutralized: bool
@@ -148,13 +157,27 @@ def _build_rl_obs(
     return obs, e_r, e_t
 
 
-def _rl_action_to_vel(action: np.ndarray, e_r: np.ndarray, e_t: np.ndarray) -> np.ndarray:
+def _rl_action_to_vel(
+    action: np.ndarray,
+    e_r: np.ndarray,
+    e_t: np.ndarray,
+    drone_pos: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Maps policy output to committed inward-attacking kamikaze velocity."""
     a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-    v_world = (
-        (a[0] * cfg.RL_MAX_SPEED_MPS) * e_r
-        + (a[1] * cfg.RL_MAX_SPEED_MPS) * e_t
-        + np.array([0.0, 0.0, a[2] * cfg.RL_MAX_VERT_MPS], dtype=np.float64)
-    )
+    # Force inward commitment: radial speed in [-14.5, -2.5] m/s (cannot retreat out of arena)
+    vr = -2.5 - 0.5 * (1.0 - a[0]) * (cfg.RL_MAX_SPEED_MPS - 2.5)
+    vt = a[1] * (cfg.RL_MAX_SPEED_MPS * 0.85)
+    vz = a[2] * cfg.RL_MAX_VERT_MPS
+
+    # Terminal dive guidance inside 4.0m so attacker slams into Emden's 0.35m chassis
+    if drone_pos is not None:
+        r_h = math.hypot(float(drone_pos[0]), float(drone_pos[1]))
+        if r_h < 4.0:
+            z_err = float(cfg.EMDEN_IMPACT_CENTER[2]) - float(drone_pos[2])
+            vz = float(np.clip(vz + 1.8 * z_err, -cfg.RL_MAX_VERT_MPS, cfg.RL_MAX_VERT_MPS))
+
+    v_world = vr * e_r + vt * e_t + np.array([0.0, 0.0, vz], dtype=np.float64)
     h_spd = math.hypot(float(v_world[0]), float(v_world[1]))
     if h_spd > cfg.RL_MAX_SPEED_MPS:
         scale = cfg.RL_MAX_SPEED_MPS / h_spd
@@ -164,7 +187,7 @@ def _rl_action_to_vel(action: np.ndarray, e_r: np.ndarray, e_t: np.ndarray) -> n
 
 
 class DroneSwarm:
-    """Manages pooled Skydio X2 drones, click-to-spawn threats, Red-Team FPV, and PPO RL Boss."""
+    """Manages Skydio X2 kamikaze divers, orbiters, Red-Team FPV, and PPO RL Boss."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, seed: int = 7):
         self.model = model
@@ -172,13 +195,12 @@ class DroneSwarm:
         self.gravity = model.opt.gravity.copy()
         self.rng = np.random.default_rng(seed)
         self.slots: Dict[int, DroneSlot] = {}
+        self.last_impacts: List[ImpactEvent] = []
 
-        # Red-Team manual FPV pilot state (drone_5)
         self.fpv_heading_rad: float = math.pi
         self.fpv_cmd_vel = np.zeros(3, dtype=np.float64)
         self.fpv_boosting: bool = False
 
-        # Trained PPO Adversarial Red-Team Boss state (ONNX)
         self.rl_session = None
         self.rl_input_name: Optional[str] = None
         self.rl_boss_id: Optional[int] = None
@@ -199,7 +221,7 @@ class DroneSwarm:
                 qvel_adr=int(model.jnt_dofadr[jid]),
                 mass=float(model.body_mass[bid]),
                 start_pos=np.zeros(3, dtype=np.float64),
-                target_pos=np.zeros(3, dtype=np.float64),
+                target_pos=cfg.EMDEN_IMPACT_CENTER.copy(),
             )
 
         self.reset_all()
@@ -229,6 +251,7 @@ class DroneSwarm:
         self._teleport(slot, np.array([px, py, cfg.DRONE_STANDBY_Z], dtype=np.float64))
 
     def reset_all(self, preserve_fpv: bool = False, preserve_rl: bool = False) -> None:
+        self.last_impacts.clear()
         for did in self.slots:
             if preserve_fpv and did == cfg.FPV_DRONE_ID and self.is_fpv_active():
                 continue
@@ -268,17 +291,14 @@ class DroneSwarm:
         altitude: float = 3.6,
         reserve_fpv: bool = False,
     ) -> Optional[int]:
-        """Spawns the ONNX-driven PPO Red-Team adversary on an available slot."""
         if self.rl_session is None and not self.load_rl_policy():
             return None
 
-        # Reuse existing RL boss slot if already assigned, else prefer drone_4
         did = None
         if self.rl_boss_id is not None and not (reserve_fpv and self.rl_boss_id == cfg.FPV_DRONE_ID):
             did = self.rl_boss_id
         else:
-            preferred = [4, 3, 2, 1, 0, 5]
-            for cand in preferred:
+            for cand in (4, 3, 2, 1, 0, 5):
                 if cand not in self.slots:
                     continue
                 if reserve_fpv and cand == cfg.FPV_DRONE_ID:
@@ -317,7 +337,6 @@ class DroneSwarm:
         active_proj_velocities: List[np.ndarray],
         ammo_frac: float,
     ) -> None:
-        """Runs one 50 Hz ONNX inference step (< 0.2 ms) for the active PPO Red-Team boss."""
         if not self.is_rl_boss_active() or self.rl_session is None:
             return
         slot = self.slots[self.rl_boss_id]
@@ -329,7 +348,7 @@ class DroneSwarm:
             wind_vec, active_proj_positions, active_proj_velocities, ammo_frac,
         )
         act = self.rl_session.run(None, {self.rl_input_name: obs[None, :]})[0][0]
-        self.rl_cmd_vel = _rl_action_to_vel(act, e_r, e_t)
+        self.rl_cmd_vel = _rl_action_to_vel(act, e_r, e_t, drone_pos=d_pos)
 
     # ---------------- Manual Red-Team FPV Pilot ----------------
 
@@ -403,7 +422,7 @@ class DroneSwarm:
             pos=pos,
             speed_mps=float(np.linalg.norm(vel)),
             alt_m=float(pos[2]),
-            dist_to_turret_m=float(np.linalg.norm(pos[:2])),
+            dist_to_turret_m=float(np.linalg.norm(pos - cfg.EMDEN_IMPACT_CENTER)),
             heading_deg=math.degrees(self.fpv_heading_rad) % 360.0,
             boosting=self.fpv_boosting,
         )
@@ -458,7 +477,8 @@ class DroneSwarm:
             [start_range * math.cos(azimuth_rad), start_range * math.sin(azimuth_rad), altitude],
             dtype=np.float64,
         )
-        slot.target_pos = np.array([0.0, 0.0, 0.85], dtype=np.float64)
+        # Aim directly into Emden's 3D chassis for true kamikaze terminal dives
+        slot.target_pos = cfg.EMDEN_IMPACT_CENTER.copy()
 
         p0, v0 = self._desired_kinematics(slot, slot.spawn_time)
         self._teleport(slot, p0, v0)
@@ -489,12 +509,12 @@ class DroneSwarm:
         elif p_up == "INBOUND":
             self.spawn_inbound(
                 did, azimuth_rad=az, start_range=rng_m, altitude=alt,
-                speed=5.2, weave_amp=0.0, loop_inbound=False,
+                speed=5.5, weave_amp=0.0, loop_inbound=False,
             )
         else:
             self.spawn_inbound(
                 did, azimuth_rad=az, start_range=rng_m, altitude=alt,
-                speed=4.8, weave_amp=1.7, weave_freq=1.2, loop_inbound=False,
+                speed=5.0, weave_amp=1.7, weave_freq=1.2, loop_inbound=False,
             )
         return did
 
@@ -513,32 +533,32 @@ class DroneSwarm:
 
         if wave_num == 1:
             self.spawn_inbound(
-                0, azimuth_rad=0.45, start_range=16.0, altitude=3.6, speed=4.4,
+                0, azimuth_rad=0.45, start_range=16.0, altitude=3.6, speed=4.6,
                 weave_amp=1.4, weave_freq=1.1, loop_inbound=False,
             )
-            self.spawn_orbit(1, radius=9.0, altitude=2.8, speed=4.6, phase=2.4, direction=1.0)
+            self.spawn_orbit(1, radius=9.0, altitude=2.8, speed=4.8, phase=2.4, direction=1.0)
             self.spawn_inbound(
-                2, azimuth_rad=-1.85, start_range=18.0, altitude=4.2, speed=4.8,
+                2, azimuth_rad=-1.85, start_range=18.0, altitude=4.2, speed=5.0,
                 weave_amp=1.6, weave_freq=1.2, loop_inbound=False,
             )
-            self.spawn_orbit(3, radius=12.0, altitude=3.6, speed=5.0, phase=-0.7, direction=-1.0)
+            self.spawn_orbit(3, radius=12.0, altitude=3.6, speed=5.2, phase=-0.7, direction=-1.0)
             return 4
 
         if wave_num == 2:
             self.spawn_inbound(
-                0, azimuth_rad=0.1, start_range=15.5, altitude=3.5, speed=5.0,
+                0, azimuth_rad=0.1, start_range=15.5, altitude=3.5, speed=5.2,
                 weave_amp=1.6, weave_freq=1.2, loop_inbound=False,
             )
             self.spawn_inbound(
-                1, azimuth_rad=2.1, start_range=17.0, altitude=4.0, speed=5.2,
+                1, azimuth_rad=2.1, start_range=17.0, altitude=4.0, speed=5.4,
                 weave_amp=1.8, weave_freq=1.3, loop_inbound=False,
             )
             self.spawn_inbound(
-                2, azimuth_rad=-1.2, start_range=18.5, altitude=4.4, speed=5.0,
+                2, azimuth_rad=-1.2, start_range=18.5, altitude=4.4, speed=5.2,
                 weave_amp=1.5, weave_freq=1.1, loop_inbound=False,
             )
-            self.spawn_orbit(3, radius=8.5, altitude=2.7, speed=5.2, phase=1.1, direction=1.0)
-            self.spawn_orbit(4, radius=11.5, altitude=3.5, speed=5.4, phase=-2.4, direction=-1.0)
+            self.spawn_orbit(3, radius=8.5, altitude=2.7, speed=5.4, phase=1.1, direction=1.0)
+            self.spawn_orbit(4, radius=11.5, altitude=3.5, speed=5.6, phase=-2.4, direction=-1.0)
             return 5
 
         count = max_ai
@@ -548,7 +568,7 @@ class DroneSwarm:
             if i % 3 != 2:
                 rng_m = float(self.rng.uniform(14.5, 19.0))
                 alt = float(self.rng.uniform(3.0, 4.6))
-                spd = min(6.8, float(self.rng.uniform(4.8, 5.8)) + 0.25 * wave_num)
+                spd = min(7.0, float(self.rng.uniform(5.0, 6.0)) + 0.25 * wave_num)
                 weave = float(self.rng.uniform(1.2, 2.1))
                 self.spawn_inbound(
                     i, azimuth_rad=az, start_range=rng_m, altitude=alt,
@@ -557,7 +577,7 @@ class DroneSwarm:
             else:
                 rad = float(self.rng.uniform(8.0, 13.0))
                 alt = float(self.rng.uniform(2.4, min(4.2, rad * 0.34)))
-                spd = float(self.rng.uniform(4.8, 6.2))
+                spd = float(self.rng.uniform(5.0, 6.4))
                 direction = 1.0 if (i % 2 == 0) else -1.0
                 self.spawn_orbit(i, radius=rad, altitude=alt, speed=spd, phase=az, direction=direction)
         return count
@@ -611,7 +631,9 @@ class DroneSwarm:
         base_vel = fwd * slot.speed
 
         if slot.pattern == FlightPattern.WEAVE:
-            rem_frac = float(np.clip((total_dist - traveled) / max(total_dist, 1.0), 0.0, 1.0))
+            # Taper weave smoothly to 0 in the final 3.2m for a committed terminal dive into Emden
+            rem_dist = max(0.0, total_dist - traveled)
+            rem_frac = float(np.clip((rem_dist - 2.2) / max(total_dist - 2.2, 1.0), 0.0, 1.0))
             amp = slot.weave_amp * rem_frac
             w = slot.weave_freq
             lat_off = amp * math.sin(w * dt)
@@ -620,15 +642,16 @@ class DroneSwarm:
             z_vel = 0.40 * rem_frac * 1.3 * w * math.cos(1.3 * w * dt)
             pos = base_pos + side * lat_off + np.array([0.0, 0.0, z_off])
             vel = base_vel + side * lat_vel + np.array([0.0, 0.0, z_vel])
-            pos[2] = max(pos[2], 0.65)
+            pos[2] = max(pos[2], 0.30)
             return pos, vel
 
         return base_pos, base_vel
 
     def apply_flight_forces(self) -> List[int]:
-        """Applies 3D flight + attitude forces for AI swarm, Red-Team FPV, and PPO RL Boss."""
+        """Applies 3D flight forces and detects real 3D kamikaze impacts on Emden's chassis."""
         sim_time = float(self.data.time)
-        breached_ids: List[int] = []
+        impacted_ids: List[int] = []
+        self.last_impacts.clear()
 
         for slot in self.slots.values():
             bid = slot.body_id
@@ -637,15 +660,25 @@ class DroneSwarm:
                 continue
 
             qa, va = slot.qpos_adr, slot.qvel_adr
-            pos = self.data.qpos[qa : qa + 3]
-            vel = self.data.qvel[va : va + 3]
+            pos = self.data.qpos[qa : qa + 3].copy()
+            vel = self.data.qvel[va : va + 3].copy()
 
-            if (not slot.loop_inbound) and float(np.linalg.norm(pos[:2])) <= cfg.DEFENSE_PERIMETER_M:
+            # Real 3D kamikaze impact check against Emden's physical chassis
+            if (not slot.loop_inbound) and float(np.linalg.norm(pos - cfg.EMDEN_IMPACT_CENTER)) <= cfg.EMDEN_IMPACT_RADIUS_M:
                 prev_pat = slot.pattern
+                self.last_impacts.append(
+                    ImpactEvent(
+                        drone_id=slot.drone_id,
+                        impact_pos=pos.copy(),
+                        impact_vel=vel.copy(),
+                        pattern=prev_pat,
+                        damage=cfg.EMDEN_HIT_DAMAGE,
+                    )
+                )
                 self.park(slot.drone_id)
                 slot.pattern = prev_pat
                 slot.state = DroneState.BREACHED
-                breached_ids.append(slot.drone_id)
+                impacted_ids.append(slot.drone_id)
                 continue
 
             if slot.pattern in (FlightPattern.MANUAL_FPV, FlightPattern.RL_ADVERSARY):
@@ -710,7 +743,7 @@ class DroneSwarm:
             self.data.xfrc_applied[bid, :3] = force_w
             self.data.xfrc_applied[bid, 3:] = tau_w
 
-        return breached_ids
+        return impacted_ids
 
     def get_active_positions(self) -> Dict[int, np.ndarray]:
         out: Dict[int, np.ndarray] = {}

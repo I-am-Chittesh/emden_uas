@@ -2,8 +2,9 @@
 sensors and radars simulation for emden
 '''
 import math
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, List
+
 import numpy as np
 
 import worldconfig as cfg
@@ -15,188 +16,186 @@ class TrackEstimate:
     pos: np.ndarray
     vel: np.ndarray
     range_m: float
-    closing_speed: float
+    closing_speed_mps: float
     threat_score: float
     hits: int
     age_s: float
+    acc: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
 
 
-class KalmanTrack3D:
-    """6-state constant-velocity 3D Kalman Filter: [x, y, z, vx, vy, vz]."""
+class _KalmanTrack9D:
+    """9-state Singer Constant-Acceleration Kalman Filter [x, y, z, vx, vy, vz, ax, ay, az]."""
 
-    def __init__(self, track_id: int, init_pos: np.ndarray, timestamp: float, pos_std: float):
+    def __init__(self, track_id: int, init_pos: np.ndarray, sim_time: float):
         self.track_id = track_id
-        self.x = np.zeros(6, dtype=np.float64)
+        self.x = np.zeros(9, dtype=np.float64)
         self.x[:3] = init_pos
-
-        # High initial velocity uncertainty until second measurement arrives
-        self.P = np.diag([
-            pos_std**2, pos_std**2, pos_std**2,
-            25.0, 25.0, 25.0,
-        ]).astype(np.float64)
-
-        self.H = np.zeros((3, 6), dtype=np.float64)
-        self.H[0, 0] = 1.0
-        self.H[1, 1] = 1.0
-        self.H[2, 2] = 1.0
+        self.P = np.diag([0.25, 0.25, 0.25, 9.0, 9.0, 4.0, 6.0, 6.0, 3.0]).astype(np.float64)
 
         self.hits = 1
-        self.last_update_time = timestamp
+        self.last_predict_t = sim_time
+        self.last_meas_t = sim_time
+        self.prev_meas_pos = init_pos.copy()
+        self.prev_meas_t = sim_time
 
-    def predict(self, dt: float, accel_std: float) -> None:
-        if dt <= 0.0:
+        self._H = np.zeros((3, 9), dtype=np.float64)
+        self._H[:3, :3] = np.eye(3)
+        self._R = (cfg.RADAR_POS_NOISE_STD_M ** 2) * np.eye(3, dtype=np.float64)
+        self._I9 = np.eye(9, dtype=np.float64)
+
+    def predict(self, sim_time: float) -> None:
+        dt = sim_time - self.last_predict_t
+        if dt <= 1e-6:
             return
+        self.last_predict_t = sim_time
 
-        F = np.eye(6, dtype=np.float64)
-        F[0, 3] = dt
-        F[1, 4] = dt
-        F[2, 5] = dt
+        tau = cfg.KF_ACC_TAU_S
+        decay = math.exp(-dt / tau)
+        a_v = tau * (1.0 - decay)
+        a_p = (tau * tau) * (decay + (dt / tau) - 1.0)
 
-        q = accel_std**2
+        F = np.eye(9, dtype=np.float64)
+        for i in range(3):
+            F[i, i + 3] = dt
+            F[i, i + 6] = a_p
+            F[i + 3, i + 6] = a_v
+            F[i + 6, i + 6] = decay
+
+        # Continuous white-noise jerk process covariance
+        qj = cfg.KF_JERK_STD ** 2
         dt2 = dt * dt
         dt3 = dt2 * dt
         dt4 = dt3 * dt
+        dt5 = dt4 * dt
+        q_block = np.array(
+            [
+                [dt5 / 20.0, dt4 / 8.0, dt3 / 6.0],
+                [dt4 / 8.0,  dt3 / 3.0, dt2 / 2.0],
+                [dt3 / 6.0,  dt2 / 2.0, dt],
+            ],
+            dtype=np.float64,
+        ) * qj
 
-        Q = np.zeros((6, 6), dtype=np.float64)
+        Q = np.zeros((9, 9), dtype=np.float64)
         for i in range(3):
-            Q[i, i] = 0.25 * dt4 * q
-            Q[i, i + 3] = 0.5 * dt3 * q
-            Q[i + 3, i] = 0.5 * dt3 * q
-            Q[i + 3, i + 3] = dt2 * q
+            idx = [i, i + 3, i + 6]
+            Q[np.ix_(idx, idx)] = q_block
 
         self.x = F @ self.x
         self.P = F @ self.P @ F.T + Q
 
-    def update(self, z_meas: np.ndarray, pos_std: float, timestamp: float) -> None:
-        R = (pos_std**2) * np.eye(3, dtype=np.float64)
-        y = z_meas - (self.H @ self.x)
-        S = self.H @ self.P @ self.H.T + R
-        K = self.P @ self.H.T @ np.linalg.inv(S)
+    def update(self, meas_pos: np.ndarray, sim_time: float) -> None:
+        self.predict(sim_time)
+
+        # Two-point velocity bootstrap on the 2nd hit for instant fast convergence
+        if self.hits == 1:
+            dt_m = max(sim_time - self.prev_meas_t, 1e-3)
+            v_init = np.clip((meas_pos - self.prev_meas_pos) / dt_m, -18.0, 18.0)
+            self.x[:3] = meas_pos
+            self.x[3:6] = v_init
+            self.x[6:9] = 0.0
+            self.hits = 2
+            self.last_meas_t = sim_time
+            self.prev_meas_pos = meas_pos.copy()
+            self.prev_meas_t = sim_time
+            return
+
+        y = meas_pos - self.x[:3]
+        S = self.P[:3, :3] + self._R
+        K = self.P[:, :3] @ np.linalg.inv(S)
 
         self.x = self.x + K @ y
+        I_KH = self._I9 - K @ self._H
+        self.P = I_KH @ self.P @ I_KH.T + K @ self._R @ K.T
 
-        # Joseph form preserves symmetry and positive-definiteness
-        I_KH = np.eye(6, dtype=np.float64) - (K @ self.H)
-        self.P = I_KH @ self.P @ I_KH.T + K @ R @ K.T
+        # Physically bound estimated acceleration so single noisy returns never spike lead
+        a_norm = float(np.linalg.norm(self.x[6:9]))
+        if a_norm > cfg.KF_MAX_ACCEL_MPS2:
+            self.x[6:9] *= cfg.KF_MAX_ACCEL_MPS2 / a_norm
 
         self.hits += 1
-        self.last_update_time = timestamp
+        self.last_meas_t = sim_time
+        self.prev_meas_pos = meas_pos.copy()
+        self.prev_meas_t = sim_time
 
 
 class SearchRadar:
-    """360-degree noisy wide-area search radar with per-target Kalman tracking."""
+    """360 deg C-UAS search radar paired with a 9-state Singer Constant-Acceleration Kalman tracker."""
 
     def __init__(self, seed: int = 42):
-        self.origin = cfg.RADOME_POS.copy()
-        self.max_range = cfg.RADAR_MAX_RANGE_M
-        self.min_elev = math.radians(cfg.RADAR_MIN_ELEV_DEG)
-        self.max_elev = math.radians(cfg.RADAR_MAX_ELEV_DEG)
-        self.scan_period = 1.0 / cfg.RADAR_UPDATE_HZ
-        self.noise_std = cfg.RADAR_POS_NOISE_STD_M
-        self.miss_prob = cfg.RADAR_MISS_PROB
-        self.accel_std = cfg.KF_PROCESS_ACCEL_STD
-        self.timeout_s = cfg.KF_TRACK_TIMEOUT_S
-
         self.rng = np.random.default_rng(seed)
-        self.tracks: Dict[int, KalmanTrack3D] = {}
-        self._last_step_time: Optional[float] = None
-        self._last_scan_time: float = -1e9
+        self.update_period = 1.0 / cfg.RADAR_UPDATE_HZ
+        self.last_scan_time = -1e9
+        self._tracks: Dict[int, _KalmanTrack9D] = {}
 
     def reset(self) -> None:
-        self.tracks.clear()
-        self._last_step_time = None
-        self._last_scan_time = -1e9
+        self._tracks.clear()
+        self.last_scan_time = -1e9
 
-    def _in_envelope(self, target_pos: np.ndarray) -> bool:
-        rel = target_pos - self.origin
-        dist = float(np.linalg.norm(rel))
-        if dist < 0.5 or dist > self.max_range:
+    def _in_radar_volume(self, pos: np.ndarray) -> bool:
+        rel = pos - cfg.RADOME_POS
+        rng = float(np.linalg.norm(rel))
+        if rng < 0.4 or rng > cfg.RADAR_MAX_RANGE_M:
             return False
-        horiz = math.hypot(rel[0], rel[1])
-        elev = math.atan2(rel[2], max(horiz, 1e-6))
-        return self.min_elev <= elev <= self.max_elev
+        horiz = math.hypot(float(rel[0]), float(rel[1]))
+        elev_deg = math.degrees(math.atan2(float(rel[2]), max(horiz, 1e-6)))
+        return cfg.RADAR_MIN_ELEV_DEG <= elev_deg <= cfg.RADAR_MAX_ELEV_DEG
 
-    def step(
-        self,
-        sim_time: float,
-        active_drones: Dict[int, np.ndarray],
-    ) -> List[TrackEstimate]:
-        """Advance radar tracks to sim_time and return confirmed targets ranked by threat."""
-        if self._last_step_time is not None:
-            dt = sim_time - self._last_step_time
-            if dt > 0.0:
-                for track in self.tracks.values():
-                    track.predict(dt, self.accel_std)
-        self._last_step_time = sim_time
-
-        # Periodic radar measurement scan
-        if (sim_time - self._last_scan_time) >= self.scan_period:
-            self._last_scan_time = sim_time
-            for drone_id, true_pos in active_drones.items():
-                if not self._in_envelope(true_pos):
+    def step(self, sim_time: float, true_positions: Dict[int, np.ndarray]) -> List[TrackEstimate]:
+        # 1. Run noisy 25 Hz radar measurement scan
+        if (sim_time - self.last_scan_time) >= self.update_period:
+            self.last_scan_time = sim_time
+            for did, tpos in true_positions.items():
+                if not self._in_radar_volume(tpos):
                     continue
-                if self.rng.random() < self.miss_prob:
+                if self.rng.random() < cfg.RADAR_MISS_PROB:
                     continue
-
-                noisy_pos = true_pos + self.rng.normal(0.0, self.noise_std, size=3)
-                if drone_id not in self.tracks:
-                    self.tracks[drone_id] = KalmanTrack3D(
-                        drone_id, noisy_pos, sim_time, self.noise_std
-                    )
+                meas = tpos + self.rng.normal(0.0, cfg.RADAR_POS_NOISE_STD_M, size=3)
+                if did in self._tracks:
+                    self._tracks[did].update(meas, sim_time)
                 else:
-                    self.tracks[drone_id].update(noisy_pos, self.noise_std, sim_time)
+                    self._tracks[did] = _KalmanTrack9D(did, meas, sim_time)
 
-        # Drop stale or neutralized tracks
-        stale_ids = [
-            tid for tid, tr in self.tracks.items()
-            if (sim_time - tr.last_update_time) > self.timeout_s
-            or tid not in active_drones
+        # 2. Propagate all active tracks continuously to sim_time & prune stale tracks
+        stale = [
+            tid for tid, tr in self._tracks.items()
+            if (sim_time - tr.last_meas_t) > cfg.KF_TRACK_TIMEOUT_S
         ]
-        for tid in stale_ids:
-            del self.tracks[tid]
+        for tid in stale:
+            del self._tracks[tid]
 
-        # Build ranked threat list
-        estimates: List[TrackEstimate] = []
-        for tid, tr in self.tracks.items():
+        out: List[TrackEstimate] = []
+        for tid, tr in self._tracks.items():
+            tr.predict(sim_time)
             if tr.hits < cfg.KF_CONFIRM_HITS:
                 continue
 
             pos = tr.x[:3].copy()
-            vel = tr.x[3:].copy()
-            rel = pos - self.origin
-            rng_m = float(np.linalg.norm(rel))
-            closing = -float(np.dot(rel, vel)) / max(rng_m, 0.1)
+            vel = tr.x[3:6].copy()
+            acc = tr.x[6:9].copy()
 
-            # Closer and faster-closing targets rank highest
-            threat = (100.0 / max(rng_m, 1.0)) + 1.5 * max(0.0, closing)
+            rel = pos - cfg.EMDEN_IMPACT_CENTER
+            rng = float(np.linalg.norm(rel))
+            unit_in = -rel / max(rng, 1e-6)
+            closing = float(np.dot(vel, unit_in))
 
-            estimates.append(
+            # Threat score: close, fast-closing kamikaze divers always take top priority
+            tti_est = rng / max(closing, 1.5)
+            threat = (28.0 / max(rng, 1.0)) + max(0.0, closing) * 1.45 + (14.0 / max(tti_est, 0.5))
+
+            out.append(
                 TrackEstimate(
                     track_id=tid,
                     pos=pos,
                     vel=vel,
-                    range_m=rng_m,
-                    closing_speed=closing,
+                    acc=acc,
+                    range_m=rng,
+                    closing_speed_mps=closing,
                     threat_score=threat,
                     hits=tr.hits,
-                    age_s=sim_time - tr.last_update_time,
+                    age_s=sim_time - tr.last_meas_t,
                 )
             )
 
-        estimates.sort(key=lambda e: e.threat_score, reverse=True)
-        return estimates
-
-    @staticmethod
-    def select_priority(tracks: List[TrackEstimate]) -> Optional[TrackEstimate]:
-        return tracks[0] if tracks else None
-
-    @staticmethod
-    def select_dual_targets(
-        tracks: List[TrackEstimate],
-    ) -> Tuple[Optional[TrackEstimate], Optional[TrackEstimate]]:
-        """Primary target for Wing 1, secondary (or same) target for Wing 2."""
-        if not tracks:
-            return None, None
-        if len(tracks) == 1:
-            return tracks[0], tracks[0]
-        return tracks[0], tracks[1]
+        out.sort(key=lambda t: t.threat_score, reverse=True)
+        return out

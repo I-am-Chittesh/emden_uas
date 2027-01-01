@@ -24,10 +24,13 @@ class FireControlState(Enum):
     LEAD_CONVERGED = "LEAD LOCKED"
     AUTH_REQ = "AUTH REQ"
     FIRING = "ENGAGING"
+    BURST_PAUSE = "BURST WAIT"
+    AMBUSH_SWAP = "AMBUSH SWAP"
     MANUAL_RWS = "RWS MANUAL"
     RELOADING = "RELOADING"
     OUT_OF_ENVELOPE = "OUT OF ENV"
     WINCHESTER = "NO AMMO"
+    SYS_OFFLINE = "SYS OFFLINE"
 
 
 @dataclass
@@ -44,6 +47,22 @@ class BallisticSolution:
     wind_comp_active: bool = False
     wind_drift_m: float = 0.0
     reason: str = "OK"
+
+
+def _predict_target_singer(
+    pt: np.ndarray,
+    vt: np.ndarray,
+    at: Optional[np.ndarray],
+    t: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Predicts curved target position & velocity using Singer exponentially-damped acceleration."""
+    if at is None:
+        return pt + vt * t, vt
+    tau = cfg.KF_ACC_TAU_S
+    decay = math.exp(-t / tau)
+    c_p = (tau * tau) * (decay + (t / tau) - 1.0)
+    c_v = tau * (1.0 - decay)
+    return pt + vt * t + at * c_p, vt + at * c_v
 
 
 def _rollout_rk2(
@@ -86,7 +105,7 @@ def _rollout_rk2(
 
 
 class BallisticSolver:
-    """Gravity- and crosswind/drag-compensated 3D ballistic lead-angle solver."""
+    """Gravity-, crosswind/drag-, and target-acceleration-compensated 3D ballistic lead solver."""
 
     def __init__(
         self,
@@ -107,11 +126,19 @@ class BallisticSolver:
         wind_vel: Optional[np.ndarray] = None,
         drag_k: float = 0.0,
         compensate_wind: bool = True,
+        target_acc: Optional[np.ndarray] = None,
     ) -> BallisticSolution:
-        """Solves 3D ballistic lead; upgrades to RK2 predictor-corrector when drag_k > 0."""
+        """Solves 3D ballistic lead including curved target acceleration & RK2 crosswind drag."""
         p0 = np.asarray(muzzle_pos, dtype=np.float64)
         pt = np.asarray(target_pos, dtype=np.float64)
         vt = np.asarray(target_vel, dtype=np.float64)
+        at = None
+        if target_acc is not None:
+            at = np.asarray(target_acc, dtype=np.float64).copy()
+            an = float(np.linalg.norm(at))
+            if an > cfg.KF_MAX_ACCEL_MPS2:
+                at *= cfg.KF_MAX_ACCEL_MPS2 / an
+
         r = pt - p0
         a = -0.5 * self.g
 
@@ -130,7 +157,7 @@ class BallisticSolver:
                 reason="RANGE",
             )
 
-        # Stage 1: Exact vacuum quartic initial guess
+        # Stage 1: Exact constant-velocity vacuum quartic initial guess
         c4 = float(np.dot(a, a))
         c3 = 2.0 * float(np.dot(vt, a))
         c2 = float(np.dot(vt, vt)) + 2.0 * float(np.dot(r, a)) - (self.v0 * self.v0)
@@ -158,9 +185,10 @@ class BallisticSolver:
             )
 
         t = min(real_pos)
-        for _ in range(2):
-            d = r + vt * t + a * (t * t)
-            dp = vt + 2.0 * a * t
+        for _ in range(3):
+            p_pred, v_pred = _predict_target_singer(pt, vt, at, t)
+            d = (p_pred - p0) + a * (t * t)
+            dp = v_pred + 2.0 * a * t
             f_val = float(np.dot(d, d)) - (self.v0 * t) ** 2
             f_der = 2.0 * float(np.dot(d, dp)) - 2.0 * (self.v0 * self.v0) * t
             if abs(f_der) > 1e-9:
@@ -168,19 +196,18 @@ class BallisticSolver:
                 if 1e-3 < t_next <= cfg.MAX_TOF_S:
                     t = t_next
 
-        intercept_vac = pt + vt * t
+        intercept_vac, _ = _predict_target_singer(pt, vt, at, t)
         drop_vac = -0.5 * self.g * (t * t)
         aim_vac = intercept_vac + drop_vac
         vac_vec = aim_vac - p0
         vac_dir = vac_vec / max(float(np.linalg.norm(vac_vec)), 1e-6)
 
-        # If no aerodynamic drag/wind requested (e.g. Phase 3 test3.py), return exact vacuum solution
         if drag_k <= 1e-9:
             los_dir = r / max(dist, 1e-6)
             lead_deg = math.degrees(math.acos(float(np.clip(np.dot(los_dir, vac_dir), -1.0, 1.0))))
             horiz = math.hypot(float(vac_dir[0]), float(vac_dir[1]))
             aim_elev_deg = math.degrees(math.atan2(float(vac_dir[2]), max(horiz, 1e-6)))
-            in_env = (self.min_elev_deg <= aim_elev_deg <= self.max_elev_deg) and (intercept_vac[2] > 0.30)
+            in_env = (self.min_elev_deg <= aim_elev_deg <= self.max_elev_deg) and (intercept_vac[2] > 0.25)
             return BallisticSolution(
                 valid=True,
                 in_envelope=in_env,
@@ -196,31 +223,26 @@ class BallisticSolver:
                 reason="OK" if in_env else "ELEV_LIMIT",
             )
 
-        # Stage 2: Fast RK2 predictor-corrector for quadratic drag + 3D crosswind
+        # Stage 2: RK2 predictor-corrector for quadratic drag + crosswind + curved acceleration
         use_wind = bool(compensate_wind and wind_vel is not None)
         wx = float(wind_vel[0]) if use_wind else 0.0
         wy = float(wind_vel[1]) if use_wind else 0.0
         wz = float(wind_vel[2]) if use_wind else 0.0
 
         p0x, p0y, p0z = float(p0[0]), float(p0[1]), float(p0[2])
-        ptx, pty, ptz = float(pt[0]), float(pt[1]), float(pt[2])
-        vtx, vty, vtz = float(vt[0]), float(vt[1]), float(vt[2])
         ux, uy, uz = float(vac_dir[0]), float(vac_dir[1]), float(vac_dir[2])
-
-        # Account for initial speed decay on starting TOF guess
         t = min(cfg.MAX_TOF_S, t * (1.0 + 0.45 * drag_k * dist))
 
         for _ in range(7):
             (ex, ey, ez), (evx, evy, evz) = _rollout_rk2(
                 p0x, p0y, p0z, ux, uy, uz, self.v0, t, wx, wy, wz, self.gz, drag_k, n_steps=12
             )
-            tx = ptx + vtx * t
-            ty = pty + vty * t
-            tz = ptz + vtz * t
+            p_pred, v_pred = _predict_target_singer(pt, vt, at, t)
+            tx, ty, tz = float(p_pred[0]), float(p_pred[1]), float(p_pred[2])
+            vtx, vty, vtz = float(v_pred[0]), float(v_pred[1]), float(v_pred[2])
 
             errx, erry, errz = tx - ex, ty - ey, tz - ez
-            err_sq = errx * errx + erry * erry + errz * errz
-            if err_sq < 1e-8:
+            if (errx * errx + erry * erry + errz * errz) < 1e-8:
                 break
 
             vrx, vry, vrz = evx - vtx, evy - vty, evz - vtz
@@ -228,7 +250,6 @@ class BallisticSolver:
             dt_corr = (errx * vrx + erry * vry + errz * vrz) / max(vr_sq, 1.0)
             t = max(0.01, min(cfg.MAX_TOF_S, t + dt_corr))
 
-            # Transverse angular correction scaled by traveled range
             epx = errx - vrx * dt_corr
             epy = erry - vry * dt_corr
             epz = errz - vrz * dt_corr
@@ -245,11 +266,10 @@ class BallisticSolver:
                 uz /= unorm
 
         launch_dir = np.array([ux, uy, uz], dtype=np.float64)
-        intercept_pos = pt + vt * t
+        intercept_pos, _ = _predict_target_singer(pt, vt, at, t)
         dist_int = max(float(np.linalg.norm(intercept_pos - p0)), 0.5)
         aim_pos = p0 + launch_dir * dist_int
 
-        # Measure how much wind deflection the solver compensated (for HUD telemetry)
         wind_drift_m = 0.0
         if use_wind:
             (nx, ny, nz), _ = _rollout_rk2(
@@ -265,7 +285,7 @@ class BallisticSolver:
         lead_deg = math.degrees(math.acos(float(np.clip(np.dot(los_dir, launch_dir), -1.0, 1.0))))
         horiz = math.hypot(ux, uy)
         aim_elev_deg = math.degrees(math.atan2(uz, max(horiz, 1e-6)))
-        in_env = (self.min_elev_deg <= aim_elev_deg <= self.max_elev_deg) and (intercept_pos[2] > 0.30)
+        in_env = (self.min_elev_deg <= aim_elev_deg <= self.max_elev_deg) and (intercept_pos[2] > 0.25)
 
         return BallisticSolution(
             valid=True,
@@ -291,7 +311,6 @@ class BallisticSolver:
         drag_k: float = cfg.PROJ_DRAG_K,
         n_segments: int = 8,
     ) -> List[np.ndarray]:
-        """Samples the true wind-curved 3D ballistic arc for MuJoCo viewer visualization."""
         pts = [np.asarray(muzzle_pos, dtype=np.float64).copy()]
         px, py, pz = float(muzzle_pos[0]), float(muzzle_pos[1]), float(muzzle_pos[2])
         vx = float(launch_dir[0]) * self.v0
@@ -324,7 +343,7 @@ class BallisticSolver:
 
 
 class FireControlFSM:
-    """State machine supporting AUTO (C-RAM), HOTL (Human-on-the-Loop), and RWS Manual doctrines."""
+    """State machine with AUTO/HOTL/RWS doctrines, 3-round C-RAM bursts, and ambush-swap gating."""
 
     def __init__(self, doctrine: EngagementDoctrine = EngagementDoctrine.AUTO):
         self.doctrine = doctrine
@@ -334,17 +353,46 @@ class FireControlFSM:
         self.hotl_auth_target: Optional[int] = None
         self.hotl_auth_until: float = -1.0
 
+        # Controlled 3-round burst discipline
+        self.burst_rounds_fired: int = 0
+        self.burst_cooldown_until: float = -1.0
+        self.consec_bursts_on_target: int = 0
+        self._burst_target_id: Optional[int] = None
+
     def reset(self) -> None:
         self.state = FireControlState.SEARCH
         self.converged_since = None
         self.hotl_auth_target = None
         self.hotl_auth_until = -1.0
+        self.reset_bursts()
+
+    def reset_bursts(self) -> None:
+        self.burst_rounds_fired = 0
+        self.burst_cooldown_until = -1.0
+        self.consec_bursts_on_target = 0
+        self._burst_target_id = None
+
+    def notify_round_fired(self, sim_time: float, target_id: Optional[int] = None) -> bool:
+        """Tracks controlled 3-round bursts; returns True when a burst completes."""
+        if target_id != self._burst_target_id:
+            self._burst_target_id = target_id
+            self.burst_rounds_fired = 0
+            self.consec_bursts_on_target = 0
+
+        self.burst_rounds_fired += 1
+        if self.burst_rounds_fired >= cfg.BURST_MAX_ROUNDS:
+            self.burst_rounds_fired = 0
+            self.burst_cooldown_until = sim_time + cfg.BURST_COOLDOWN_S
+            self.consec_bursts_on_target += 1
+            return True
+        return False
 
     def set_doctrine(self, doctrine: EngagementDoctrine) -> None:
         self.doctrine = doctrine
         self.converged_since = None
         self.hotl_auth_target = None
         self.hotl_auth_until = -1.0
+        self.reset_bursts()
 
     def cycle_doctrine(self) -> EngagementDoctrine:
         order = (EngagementDoctrine.AUTO, EngagementDoctrine.HOTL, EngagementDoctrine.RWS)
@@ -353,7 +401,6 @@ class FireControlFSM:
         return nxt
 
     def authorize_hotl(self, target_id: Optional[int], sim_time: float) -> None:
-        """Grants Human-on-the-Loop fire clearance for the locked target."""
         if target_id is not None:
             self.hotl_auth_target = target_id
             self.hotl_auth_until = sim_time + cfg.HOTL_AUTH_WINDOW_S
@@ -369,8 +416,15 @@ class FireControlFSM:
         ammo_remaining: int,
         is_reloading: bool = False,
         target_id: Optional[int] = None,
+        is_swapping_pod: bool = False,
+        system_offline: bool = False,
     ) -> Tuple[FireControlState, bool]:
         """Returns (current_state, should_fire_now)."""
+        if system_offline:
+            self.state = FireControlState.SYS_OFFLINE
+            self.converged_since = None
+            return self.state, False
+
         if is_reloading:
             self.state = FireControlState.RELOADING
             self.converged_since = None
@@ -378,6 +432,11 @@ class FireControlFSM:
 
         if self.doctrine == EngagementDoctrine.RWS:
             self.state = FireControlState.MANUAL_RWS if ammo_remaining > 0 else FireControlState.WINCHESTER
+            self.converged_since = None
+            return self.state, False
+
+        if is_swapping_pod:
+            self.state = FireControlState.AMBUSH_SWAP
             self.converged_since = None
             return self.state, False
 
@@ -417,7 +476,6 @@ class FireControlFSM:
             self.state = FireControlState.LEAD_CONVERGED
             return self.state, False
 
-        # Human-on-the-Loop (HOTL): hold at AUTH REQ until operator authorizes this target
         if self.doctrine == EngagementDoctrine.HOTL:
             cleared = (
                 target_id is not None
@@ -427,6 +485,10 @@ class FireControlFSM:
             if not cleared:
                 self.state = FireControlState.AUTH_REQ
                 return self.state, False
+
+        if sim_time < self.burst_cooldown_until:
+            self.state = FireControlState.BURST_PAUSE
+            return self.state, False
 
         self.state = FireControlState.FIRING
         return self.state, True
