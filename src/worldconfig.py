@@ -8,9 +8,10 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WORLD_XML = str(PROJECT_ROOT / "assets" / "world.xml")
 
-# Phase 4 AI dataset & exported ONNX model paths
+# Phase 4 & 5 paths
 DATASETS_DIR = PROJECT_ROOT / "datasets"
 MODELS_DIR = PROJECT_ROOT / "trainingmodels"
+RESULTS_DIR = PROJECT_ROOT / "bechresults"
 YOLO_ONNX_PATH = str(MODELS_DIR / "yolo26n_uas.onnx")
 RL_RED_ONNX_PATH = str(MODELS_DIR / "red_policy.onnx")
 
@@ -41,16 +42,17 @@ PIN2_POS = np.array([-0.07004, -0.00039, 0.27116], dtype=np.float64)
 WING1_ZERO_ELEV_RAD = math.radians(23.0)
 WING2_ZERO_ELEV_RAD = math.radians(22.0)
 
-KP_YAW = 85.0
-KD_YAW = 5.0
-KP_PITCH = 35.0
-KD_PITCH = 1.2
+# Crisp, critically damped high-speed servo gains (numerically stable at dt=0.002s)
+KP_YAW = 105.0
+KD_YAW = 6.2
+KP_PITCH = 38.0
+KD_PITCH = 1.3
 
 YAW_TORQUE_LIMIT = 80.0
 PITCH_TORQUE_LIMIT = 45.0
 
-MAX_YAW_RATE = 7.5
-MAX_PITCH_RATE = 6.0
+MAX_YAW_RATE = 8.5
+MAX_PITCH_RATE = 6.8
 LIMIT_MARGIN_RAD = 0.03
 
 MAX_DRONES = 6
@@ -60,7 +62,7 @@ DRONE_STANDBY_Z = 0.08
 ARENA_RADIUS_M = 22.0
 DEFENSE_PERIMETER_M = 2.0
 
-# Phase 4.5: Real 3D Kamikaze Impact & Emden Armor Integrity
+# 3D Kamikaze Impact & Emden Armor Integrity
 EMDEN_MAX_HP = 100
 EMDEN_HIT_DAMAGE = 35
 EMDEN_IMPACT_CENTER = np.array([0.0, 0.0, 0.35], dtype=np.float64)
@@ -73,11 +75,12 @@ RADAR_UPDATE_HZ = 25.0
 RADAR_POS_NOISE_STD_M = 0.14
 RADAR_MISS_PROB = 0.04
 
-# 9-State Singer Constant-Acceleration Kalman Filter
+# Tuned 9-State Singer Constant-Acceleration Kalman Filter (low jitter, sharp curve lead)
 KF_PROCESS_ACCEL_STD = 3.0
-KF_JERK_STD = 7.0
-KF_ACC_TAU_S = 1.35
-KF_MAX_ACCEL_MPS2 = 14.0
+KF_JERK_STD = 2.2
+KF_ACC_TAU_S = 0.85
+KF_ACC_DEADBAND_MPS2 = 0.65
+KF_MAX_ACCEL_MPS2 = 10.0
 KF_TRACK_TIMEOUT_S = 1.5
 KF_CONFIRM_HITS = 2
 
@@ -115,15 +118,15 @@ DRONE_CENTER_Z_OFFSET = 0.05
 RECOIL_PITCH_KICK_RADS = 0.04
 
 FIRE_MIN_KF_HITS = 3
-FIRE_AIM_TOL_DEG = 2.4
-FIRE_HOLD_TIME_S = 0.04
+FIRE_AIM_TOL_DEG = 2.8
+FIRE_HOLD_TIME_S = 0.03
 
-# Phase 4.5: C-RAM Burst Discipline & Front-Intercept Opposite-Pod Ambush
-BURST_MAX_ROUNDS = 3
-BURST_COOLDOWN_S = 0.22
-AMBUSH_MAX_CONSEC_BURSTS = 2
-AMBUSH_SWAP_COOLDOWN_S = 0.90
-AMBUSH_CROSSING_RATE_RADS = 0.32
+# Decisive C-RAM Burst Discipline & Opposite-Pod Ambush
+BURST_MAX_ROUNDS = 4
+BURST_COOLDOWN_S = 0.12
+AMBUSH_MAX_CONSEC_BURSTS = 3
+AMBUSH_SWAP_COOLDOWN_S = 1.40
+AMBUSH_CROSSING_RATE_RADS = 0.45
 
 HOTL_AUTH_WINDOW_S = 2.5
 RWS_YAW_SPEED_RADS = 2.6

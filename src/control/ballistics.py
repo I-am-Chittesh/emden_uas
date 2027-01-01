@@ -55,7 +55,6 @@ def _predict_target_singer(
     at: Optional[np.ndarray],
     t: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Predicts curved target position & velocity using Singer exponentially-damped acceleration."""
     if at is None:
         return pt + vt * t, vt
     tau = cfg.KF_ACC_TAU_S
@@ -73,7 +72,6 @@ def _rollout_rk2(
     gz: float, drag_k: float,
     n_steps: int = 12,
 ) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
-    """Fast scalar RK2 integration of a projectile under gravity + quadratic wind drag."""
     px, py, pz = p0x, p0y, p0z
     vx, vy, vz = v0 * ux, v0 * uy, v0 * uz
     h = t / n_steps
@@ -128,7 +126,6 @@ class BallisticSolver:
         compensate_wind: bool = True,
         target_acc: Optional[np.ndarray] = None,
     ) -> BallisticSolution:
-        """Solves 3D ballistic lead including curved target acceleration & RK2 crosswind drag."""
         p0 = np.asarray(muzzle_pos, dtype=np.float64)
         pt = np.asarray(target_pos, dtype=np.float64)
         vt = np.asarray(target_vel, dtype=np.float64)
@@ -157,7 +154,6 @@ class BallisticSolver:
                 reason="RANGE",
             )
 
-        # Stage 1: Exact constant-velocity vacuum quartic initial guess
         c4 = float(np.dot(a, a))
         c3 = 2.0 * float(np.dot(vt, a))
         c2 = float(np.dot(vt, vt)) + 2.0 * float(np.dot(r, a)) - (self.v0 * self.v0)
@@ -223,7 +219,6 @@ class BallisticSolver:
                 reason="OK" if in_env else "ELEV_LIMIT",
             )
 
-        # Stage 2: RK2 predictor-corrector for quadratic drag + crosswind + curved acceleration
         use_wind = bool(compensate_wind and wind_vel is not None)
         wx = float(wind_vel[0]) if use_wind else 0.0
         wy = float(wind_vel[1]) if use_wind else 0.0
@@ -343,7 +338,7 @@ class BallisticSolver:
 
 
 class FireControlFSM:
-    """State machine with AUTO/HOTL/RWS doctrines, 3-round C-RAM bursts, and ambush-swap gating."""
+    """State machine with AUTO/HOTL/RWS doctrines, 4-round C-RAM bursts, and ambush-swap gating."""
 
     def __init__(self, doctrine: EngagementDoctrine = EngagementDoctrine.AUTO):
         self.doctrine = doctrine
@@ -353,7 +348,6 @@ class FireControlFSM:
         self.hotl_auth_target: Optional[int] = None
         self.hotl_auth_until: float = -1.0
 
-        # Controlled 3-round burst discipline
         self.burst_rounds_fired: int = 0
         self.burst_cooldown_until: float = -1.0
         self.consec_bursts_on_target: int = 0
@@ -373,7 +367,6 @@ class FireControlFSM:
         self._burst_target_id = None
 
     def notify_round_fired(self, sim_time: float, target_id: Optional[int] = None) -> bool:
-        """Tracks controlled 3-round bursts; returns True when a burst completes."""
         if target_id != self._burst_target_id:
             self._burst_target_id = target_id
             self.burst_rounds_fired = 0
@@ -419,7 +412,6 @@ class FireControlFSM:
         is_swapping_pod: bool = False,
         system_offline: bool = False,
     ) -> Tuple[FireControlState, bool]:
-        """Returns (current_state, should_fire_now)."""
         if system_offline:
             self.state = FireControlState.SYS_OFFLINE
             self.converged_since = None
@@ -485,6 +477,10 @@ class FireControlFSM:
             if not cleared:
                 self.state = FireControlState.AUTH_REQ
                 return self.state, False
+
+        # Never delay firing on a newly acquired priority target
+        if target_id is not None and self._burst_target_id is not None and target_id != self._burst_target_id:
+            self.reset_bursts()
 
         if sim_time < self.burst_cooldown_until:
             self.state = FireControlState.BURST_PAUSE

@@ -30,7 +30,7 @@ class _KalmanTrack9D:
         self.track_id = track_id
         self.x = np.zeros(9, dtype=np.float64)
         self.x[:3] = init_pos
-        self.P = np.diag([0.25, 0.25, 0.25, 9.0, 9.0, 4.0, 6.0, 6.0, 3.0]).astype(np.float64)
+        self.P = np.diag([0.25, 0.25, 0.25, 8.0, 8.0, 3.5, 2.5, 2.5, 1.5]).astype(np.float64)
 
         self.hits = 1
         self.last_predict_t = sim_time
@@ -61,7 +61,6 @@ class _KalmanTrack9D:
             F[i + 3, i + 6] = a_v
             F[i + 6, i + 6] = decay
 
-        # Continuous white-noise jerk process covariance
         qj = cfg.KF_JERK_STD ** 2
         dt2 = dt * dt
         dt3 = dt2 * dt
@@ -87,7 +86,6 @@ class _KalmanTrack9D:
     def update(self, meas_pos: np.ndarray, sim_time: float) -> None:
         self.predict(sim_time)
 
-        # Two-point velocity bootstrap on the 2nd hit for instant fast convergence
         if self.hits == 1:
             dt_m = max(sim_time - self.prev_meas_t, 1e-3)
             v_init = np.clip((meas_pos - self.prev_meas_pos) / dt_m, -18.0, 18.0)
@@ -108,7 +106,6 @@ class _KalmanTrack9D:
         I_KH = self._I9 - K @ self._H
         self.P = I_KH @ self.P @ I_KH.T + K @ self._R @ K.T
 
-        # Physically bound estimated acceleration so single noisy returns never spike lead
         a_norm = float(np.linalg.norm(self.x[6:9]))
         if a_norm > cfg.KF_MAX_ACCEL_MPS2:
             self.x[6:9] *= cfg.KF_MAX_ACCEL_MPS2 / a_norm
@@ -120,10 +117,11 @@ class _KalmanTrack9D:
 
 
 class SearchRadar:
-    """360 deg C-UAS search radar paired with a 9-state Singer Constant-Acceleration Kalman tracker."""
+    """360 deg C-UAS search radar paired with a smoothed 9-state Singer CA Kalman tracker."""
 
-    def __init__(self, seed: int = 42):
+    def __init__(self, seed: int = 42, noise_std_m: float = cfg.RADAR_POS_NOISE_STD_M):
         self.rng = np.random.default_rng(seed)
+        self.noise_std_m = float(noise_std_m)
         self.update_period = 1.0 / cfg.RADAR_UPDATE_HZ
         self.last_scan_time = -1e9
         self._tracks: Dict[int, _KalmanTrack9D] = {}
@@ -142,7 +140,6 @@ class SearchRadar:
         return cfg.RADAR_MIN_ELEV_DEG <= elev_deg <= cfg.RADAR_MAX_ELEV_DEG
 
     def step(self, sim_time: float, true_positions: Dict[int, np.ndarray]) -> List[TrackEstimate]:
-        # 1. Run noisy 25 Hz radar measurement scan
         if (sim_time - self.last_scan_time) >= self.update_period:
             self.last_scan_time = sim_time
             for did, tpos in true_positions.items():
@@ -150,13 +147,12 @@ class SearchRadar:
                     continue
                 if self.rng.random() < cfg.RADAR_MISS_PROB:
                     continue
-                meas = tpos + self.rng.normal(0.0, cfg.RADAR_POS_NOISE_STD_M, size=3)
+                meas = tpos + self.rng.normal(0.0, self.noise_std_m, size=3)
                 if did in self._tracks:
                     self._tracks[did].update(meas, sim_time)
                 else:
                     self._tracks[did] = _KalmanTrack9D(did, meas, sim_time)
 
-        # 2. Propagate all active tracks continuously to sim_time & prune stale tracks
         stale = [
             tid for tid, tr in self._tracks.items()
             if (sim_time - tr.last_meas_t) > cfg.KF_TRACK_TIMEOUT_S
@@ -172,14 +168,24 @@ class SearchRadar:
 
             pos = tr.x[:3].copy()
             vel = tr.x[3:6].copy()
-            acc = tr.x[6:9].copy()
+
+            # Smooth deadband on estimated acceleration: zero jitter on straight flights, clean curve lead on turns
+            if tr.hits < 5:
+                acc = np.zeros(3, dtype=np.float64)
+            else:
+                raw_acc = tr.x[6:9]
+                a_mag = float(np.linalg.norm(raw_acc))
+                if a_mag <= cfg.KF_ACC_DEADBAND_MPS2:
+                    acc = np.zeros(3, dtype=np.float64)
+                else:
+                    scale = (a_mag - cfg.KF_ACC_DEADBAND_MPS2) / a_mag
+                    acc = raw_acc * scale
 
             rel = pos - cfg.EMDEN_IMPACT_CENTER
             rng = float(np.linalg.norm(rel))
             unit_in = -rel / max(rng, 1e-6)
             closing = float(np.dot(vel, unit_in))
 
-            # Threat score: close, fast-closing kamikaze divers always take top priority
             tti_est = rng / max(closing, 1.5)
             threat = (28.0 / max(rng, 1.0)) + max(0.0, closing) * 1.45 + (14.0 / max(tti_est, 0.5))
 

@@ -29,7 +29,7 @@ class TurretState:
 
 
 class TurretController:
-    """3-DOF C-UAS turret controller with velocity feedforward & front-intercept opposite-pod ambush."""
+    """Crisp 3-DOF C-UAS turret controller with damped feedforward & shortest-path front-ambush swaps."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData):
         self.model = model
@@ -63,9 +63,7 @@ class TurretController:
         self._cmd_p1 = 0.0
         self._cmd_p2 = 0.0
 
-        # Front-intercept opposite-pod ambush state
         self.ambush_active = False
-        self.ambush_rot_sign = 0.0   # +1 CCW or -1 CW forced head-on sweep
         self.ambush_until = -1.0
         self.last_ambush_t = -1e9
 
@@ -73,7 +71,6 @@ class TurretController:
         self._initialized = False
         self.active_pod = 1
         self.ambush_active = False
-        self.ambush_rot_sign = 0.0
         self.ambush_until = -1.0
         self.last_ambush_t = -1e9
 
@@ -88,7 +85,6 @@ class TurretController:
             self.data.qvel[self.v_p2] += cfg.RECOIL_PITCH_KICK_RADS
 
     def apply_impact_shock(self, impact_vel: np.ndarray) -> None:
-        """Applies a physical recoil jolt to Emden's yaw & pitch pods on direct kamikaze hit."""
         spd = max(float(np.linalg.norm(impact_vel)), 2.0)
         sign = 1.0 if (float(impact_vel[0]) + float(impact_vel[1])) >= 0.0 else -1.0
         self.data.qvel[self.v_yaw] += sign * min(3.8, 0.35 * spd)
@@ -142,7 +138,6 @@ class TurretController:
         self.data.ctrl[self.a_p2] = float(np.clip(u_p2, -cfg.PITCH_TORQUE_LIMIT, cfg.PITCH_TORQUE_LIMIT))
 
     def _pod_intercept_time(self, pod_az: float, target_az: float, target_omega: float) -> float:
-        """Computes exact fastest time-to-intercept (s) accounting for head-on vs tail-chase motion."""
         w_max = cfg.MAX_YAW_RATE
         d_ccw = (target_az - pod_az) % (2.0 * math.pi)
         d_cw = (pod_az - target_az) % (2.0 * math.pi)
@@ -159,10 +154,7 @@ class TurretController:
         target_omega: float,
         pod_ready: Optional[Dict[int, bool]] = None,
     ) -> bool:
-        """
-        Triggers an immediate opposite-pod front-intercept ambush sweep against a crossing target.
-        Rotates opposite the target's angular velocity so the opposite pod meets it head-on.
-        """
+        """Hands off to the opposite pod via shortest angular path to meet a fast crosser head-on."""
         if self.ambush_active or (sim_time - self.last_ambush_t) < cfg.AMBUSH_SWAP_COOLDOWN_S:
             return False
         other = 3 - self.active_pod
@@ -171,12 +163,7 @@ class TurretController:
 
         self.active_pod = other
         self.ambush_active = True
-        # Sweep opposite to target angular motion so the opposite launcher ambushes from the front
-        if abs(target_omega) > 0.08:
-            self.ambush_rot_sign = -1.0 if target_omega > 0.0 else 1.0
-        else:
-            self.ambush_rot_sign = 0.0
-        self.ambush_until = sim_time + 0.65
+        self.ambush_until = sim_time + 0.55
         self.last_ambush_t = sim_time
         return True
 
@@ -199,24 +186,22 @@ class TurretController:
                 self.ambush_active = False
                 return 1
 
-        # Hold active pod during an active front-ambush sweep
         if self.ambush_active:
             return self.active_pod
 
-        # Evaluate time-to-intercept (head-on vs tail-chase) for both pods
         tti1 = self._pod_intercept_time(cur_yaw, target_az, target_omega)
         tti2 = self._pod_intercept_time(cur_yaw + math.pi, target_az, target_omega)
 
-        # Penalize tail-chasing behind a fast crossing target so opposite pod grabs front intercept
         d1 = wrap_angle(target_az - cur_yaw)
         d2 = wrap_angle(target_az - (cur_yaw + math.pi))
         if abs(target_omega) >= cfg.AMBUSH_CROSSING_RATE_RADS:
-            if d1 * target_omega > 0.0 and abs(d1) > math.radians(28.0):
-                tti1 += 0.14
-            if d2 * target_omega > 0.0 and abs(d2) > math.radians(28.0):
-                tti2 += 0.14
+            if d1 * target_omega > 0.0 and abs(d1) > math.radians(38.0):
+                tti1 += 0.10
+            if d2 * target_omega > 0.0 and abs(d2) > math.radians(38.0):
+                tti2 += 0.10
 
-        hyst_s = 0.07
+        # Strong hysteresis eliminates pod chatter on targets near +/- 90 deg
+        hyst_s = 0.12
         if self.active_pod == 1:
             if tti2 + hyst_s < tti1:
                 self.active_pod = 2
@@ -238,7 +223,6 @@ class TurretController:
         return float(np.clip(q_des, self.p2_min, self.p2_max))
 
     def step_offline(self) -> TurretState:
-        """Cuts all servo torques when Emden is destroyed (0% HP)."""
         self.data.ctrl[self.a_yaw] = 0.0
         self.data.ctrl[self.a_p1] = 0.0
         self.data.ctrl[self.a_p2] = 0.0
@@ -373,17 +357,10 @@ class TurretController:
             trim_yaw = float(np.clip(optical_trim_yaw, -0.04, 0.04))
             trim_pitch = float(np.clip(optical_trim_pitch, -0.04, 0.04))
 
+            # Always take shortest angular path — never spin 250 deg the wrong way
             yaw_delta = wrap_angle(base_yaw - cur_yaw) + trim_yaw
-
-            # During front-ambush sweep, guarantee rotation goes head-on against target motion
-            if self.ambush_active:
-                if abs(yaw_delta) < math.radians(12.0) or sim_time >= self.ambush_until:
-                    self.ambush_active = False
-                elif self.ambush_rot_sign != 0.0 and abs(yaw_delta) > math.radians(40.0):
-                    if self.ambush_rot_sign > 0.0 and yaw_delta < 0.0:
-                        yaw_delta += 2.0 * math.pi
-                    elif self.ambush_rot_sign < 0.0 and yaw_delta > 0.0:
-                        yaw_delta -= 2.0 * math.pi
+            if self.ambush_active and (abs(yaw_delta) < math.radians(10.0) or sim_time >= self.ambush_until):
+                self.ambush_active = False
 
             des_yaw = cur_yaw + yaw_delta
 
@@ -416,9 +393,9 @@ class TurretController:
             boresight_err_deg = self._compute_boresight_err(primary_pos, pod)
             on_target = (boresight_err_deg <= cfg.FIRE_AIM_TOL_DEG) and (not self.ambush_active)
 
-            # Velocity feedforward eliminates steady-state lag on orbiting/curving drones
-            if (not self.ambush_active) and boresight_err_deg < 22.0:
-                ff_yaw_vel = float(np.clip(target_omega, -cfg.MAX_YAW_RATE * 0.85, cfg.MAX_YAW_RATE * 0.85))
+            # Damped velocity feedforward eliminates lag on orbiters without overshoot
+            if (not self.ambush_active) and abs(yaw_err) < math.radians(16.0):
+                ff_yaw_vel = float(np.clip(0.75 * target_omega, -cfg.MAX_YAW_RATE * 0.8, cfg.MAX_YAW_RATE * 0.8))
 
         max_dy = cfg.MAX_YAW_RATE * dt
         max_dp = cfg.MAX_PITCH_RATE * dt
