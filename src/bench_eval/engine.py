@@ -49,7 +49,7 @@ class EpisodeConfig:
     wind_bearing_deg: float = 90.0
     wind_comp: bool = True
     use_lead: bool = True                 # False = Raw LOS baseline (ablation)
-    use_aps: bool = True                  # Roof Zenith Top-Attack APS
+    use_aps: bool = True                  # Roof Dome Top-Attack APS
     use_dual_pod: bool = True             # Simultaneous opposite-wing engagement
     use_yolo: bool = True                 # Used when render_optics=True or record_video=True
     radar_noise_m: float = cfg.RADAR_POS_NOISE_STD_M
@@ -264,7 +264,7 @@ def _pick_targets(tracks, cur_yaw: float, active_pod: int):
     return primary, (rear_cand if rear_cand is not None else best_fb)
 
 
-def _pick_zenith_threat(tracks):
+def _pick_dome_threat(tracks):
     for tr in tracks:
         if tr.hits < cfg.FIRE_MIN_KF_HITS or tr.range_m > cfg.APS_MAX_RANGE_M:
             continue
@@ -427,7 +427,7 @@ def run_episode(ep_cfg: EpisodeConfig) -> EpisodeResult:
     arena_cam = None
     video_writer = None
 
-    has_zenith_cam = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cfg.CAM_ZENITH) >= 0
+    has_dome_cam = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cfg.CAM_DOME) >= 0
 
     if need_render:
         pod_renderer = mujoco.Renderer(model, height=cfg.RENDER_H, width=cfg.RENDER_W)
@@ -436,9 +436,11 @@ def run_episode(ep_cfg: EpisodeConfig) -> EpisodeResult:
         )
         if not ep_cfg.use_yolo:
             vision.use_yolo = False
+        if has_dome_cam:
+            vision.dome_cam = cfg.CAM_DOME
 
     if ep_cfg.record_video:
-        # 5-View layout: Header (840x45) + Row1 [Arena 360x240 | Zenith 240x240 | PPI 240x240] + Row2 [W1 420x315 | W2 420x315] = 840x600
+        # 5-View layout: Header (840x45) + Row1 [Arena 360x240 | DOME 240x240 | PPI 240x240] + Row2 [W1 420x315 | W2 420x315] = 840x600
         arena_renderer = mujoco.Renderer(model, height=240, width=360)
         arena_cam = mujoco.MjvCamera()
         mujoco.mjv_defaultCamera(arena_cam)
@@ -554,7 +556,7 @@ def run_episode(ep_cfg: EpisodeConfig) -> EpisodeResult:
         tracks = radar.step(sim_t, true_positions)
         cur_yaw_now = float(data.qpos[controller.q_yaw])
         primary, secondary = _pick_targets(tracks, cur_yaw_now, controller.active_pod)
-        zenith_tgt = _pick_zenith_threat(tracks) if (ep_cfg.use_aps and ep_cfg.use_lead) else None
+        dome_tgt = _pick_dome_threat(tracks) if (ep_cfg.use_aps and ep_cfg.use_lead) else None
 
         if primary is None or primary.track_id != last_primary_id:
             opt_trim_yaw = 0.0
@@ -715,26 +717,26 @@ def run_episode(ep_cfg: EpisodeConfig) -> EpisodeResult:
                 if ep_cfg.record_video:
                     flashes.append(_MuzzleFX(fe2.tube_pos, fe2.launch_dir, sim_t))
 
-        # 3. Roof Zenith Top-Attack APS
+        # 3. Roof DOME Top-Attack APS
         if (
             (not sys_offline)
-            and zenith_tgt is not None
+            and dome_tgt is not None
             and proj_mgr.can_fire_aps(sim_t)
         ):
             aps_sol = aps_solver.solve(
                 cfg.APS_ORIGIN,
-                zenith_tgt.pos,
-                zenith_tgt.vel,
+                dome_tgt.pos,
+                dome_tgt.vel,
                 wind_vel=wind_vec,
                 drag_k=cfg.PROJ_DRAG_K,
                 compensate_wind=ep_cfg.wind_comp,
-                target_acc=zenith_tgt.acc,
+                target_acc=dome_tgt.acc,
             )
             if aps_sol.valid and aps_sol.in_envelope:
-                fe_aps = proj_mgr.fire_aps(aps_sol.launch_dir, sim_t, target_id=zenith_tgt.track_id)
+                fe_aps = proj_mgr.fire_aps(aps_sol.launch_dir, sim_t, target_id=dome_tgt.track_id)
                 if fe_aps is not None:
                     aps_firing_until = sim_t + 0.30
-                    aps_target_pos_3d = zenith_tgt.pos.copy()
+                    aps_target_pos_3d = dome_tgt.pos.copy()
                     if ep_cfg.record_video:
                         flashes.append(_MuzzleFX(fe_aps.tube_pos, fe_aps.launch_dir, sim_t, duration=0.07))
 
@@ -805,9 +807,9 @@ def run_episode(ep_cfg: EpisodeConfig) -> EpisodeResult:
             img1_raw = cv2.cvtColor(pod_renderer.render(), cv2.COLOR_RGB2BGR)
             pod_renderer.update_scene(data, camera=cfg.CAM_WING2)
             img2_raw = cv2.cvtColor(pod_renderer.render(), cv2.COLOR_RGB2BGR)
-            if ep_cfg.record_video and has_zenith_cam:
-                pod_renderer.update_scene(data, camera=cfg.CAM_ZENITH)
-                img_zen_raw = cv2.cvtColor(pod_renderer.render(), cv2.COLOR_RGB2BGR)
+            if ep_cfg.record_video and has_dome_cam:
+                pod_renderer.update_scene(data, camera=cfg.CAM_DOME)
+                img_dome_raw = cv2.cvtColor(pod_renderer.render(), cv2.COLOR_RGB2BGR)
 
             track_w1 = primary if active_pod == 1 else secondary
             track_w2 = primary if active_pod == 2 else secondary
@@ -901,10 +903,10 @@ def run_episode(ep_cfg: EpisodeConfig) -> EpisodeResult:
                     sec_firing=(sec_firing_now and active_pod != 2),
                 )
 
-                zen_hud = vision.draw_zenith_hud(
-                    img_zen_raw, data, tracks,
+                zen_hud = vision.draw_dome_hud(
+                    img_dome_raw, data, tracks,
                     aps_ammo=proj_mgr.aps_ammo,
-                    aps_target_id=(zenith_tgt.track_id if zenith_tgt is not None else None),
+                    aps_target_id=(dome_tgt.track_id if dome_tgt is not None else None),
                     aps_firing=aps_firing_now,
                     sim_time=now_sim, size=240, emden_hp=emden_hp,
                 )

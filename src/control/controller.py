@@ -61,7 +61,7 @@ class TurretState:
 
 
 class TurretController:
-"""Smooth 2nd-order profiled 3-DOF C-UAS turret controller with Overhead Deadzone Guard."""
+    """Smooth 2nd-order profiled 3-DOF C-UAS turret controller with Overhead Deadzone Guard."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData):
         self.model = model

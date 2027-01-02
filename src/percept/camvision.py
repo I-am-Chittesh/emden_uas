@@ -1,6 +1,3 @@
-'''
-optical cam vision for emden
-'''
 import math
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -49,7 +46,7 @@ def _draw_brackets(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, col: Tup
 
 
 class OpticalTracker:
-"""Stage 2 optical tracker (Wing YOLO26n/CV + Overhead Dome Cam) + C2 HUD."""
+    """Stage 2 optical tracker (Wing YOLO26n/CV + Overhead Dome Cam) + C2 HUD."""
 
     def __init__(
         self,
@@ -341,7 +338,6 @@ class OpticalTracker:
         emden_hp: int = cfg.EMDEN_MAX_HP,
     ) -> np.ndarray:
         """Overhead 110 deg Dome Cam view with 30/60 deg elevation rings & Dome APS status."""
-        # Center-crop 4:3 frame into square dome view and resize cleanly
         fh, fw = frame_bgr.shape[:2]
         if fw > fh:
             x0 = (fw - fh) // 2
@@ -351,9 +347,8 @@ class OpticalTracker:
         img = cv2.resize(sq, (size, size), interpolation=cv2.INTER_LINEAR)
         c = size // 2
 
-        # Subtle hemispherical dome aperture vignette + 30 deg / 60 deg elevation rings
         cv2.circle(img, (c, c), c - 14, (45, 95, 80), 1)
-        cv2.circle(img, (c, c), int((c - 14) * 0.56), (40, 75, 115), 1)  # ~60 deg inner top-attack ring
+        cv2.circle(img, (c, c), int((c - 14) * 0.56), (40, 75, 115), 1)
         cv2.line(img, (c - 14, c), (c + 14, c), (70, 200, 170), 1)
         cv2.line(img, (c, c - 14), (c, c + 14), (70, 200, 170), 1)
 

@@ -75,7 +75,7 @@ def _quat_from_z(z_dir: np.ndarray) -> np.ndarray:
 
 
 class ProjectileManager:
-"""Dual 6x6 wing pods + 6-charge Dome Top-Attack APS with wind drag & RF proximity airburst."""
+    """Dual 6x6 wing pods + 6-charge Dome Top-Attack APS with wind drag & RF proximity airburst."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, seed: int = 101):
         self.model = model

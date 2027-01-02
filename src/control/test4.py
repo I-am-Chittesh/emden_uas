@@ -196,7 +196,8 @@ def pick_targets(tracks, forced_id: Optional[int], cur_yaw: float, active_pod: i
     return primary, (rear_cand if rear_cand is not None else best_fallback)
 
 
-def pick_zenith_threat(tracks):
+
+def pick_dome_threat(tracks):
     """Finds the most urgent hostile inside Emden's overhead > 28 deg blind cone."""
     for tr in tracks:
         if tr.hits < cfg.FIRE_MIN_KF_HITS or tr.range_m > cfg.APS_MAX_RANGE_M:
@@ -288,8 +289,8 @@ def main():
     img_fpv_raw = np.zeros((cfg.RENDER_H, cfg.RENDER_W, 3), dtype=np.uint8)
     frame_idx = 0
 
-    print("=== EMDEN C-UAS | SMOOTH S-CURVE GNC + ZENITH EO DOME + TOP-ATTACK APS ===")
-    print(f"Optical AI : {'YOLO26n ONNX ACTIVE' if vision.use_yolo else 'CV-BLOB'} + 110 deg Zenith EO Dome")
+    print("=== EMDEN C-UAS | SMOOTH S-CURVE GNC + DOME CAM + TOP-ATTACK APS ===")
+    print(f"Optical AI : {'YOLO26n ONNX ACTIVE' if vision.use_yolo else 'CV-BLOB'} + 110 deg Dome Cam")
     print(f"RL Red-Team: {'PPO ONNX READY ([X] to spawn)' if rl_ready else 'Not trained yet'}")
     print("Controls   : [Y] YOLO/CV | [X] RL-Boss | [P/O] FPV | [1/2/3] Doctrine | [K] WindComp | [N] Repair/Wave")
 
@@ -318,7 +319,7 @@ def main():
 
             primary = None
             secondary = None
-            zenith_tgt = None
+            dome_tgt = None
             tracks = []
             solution = None
             sec_solution = None
@@ -386,7 +387,7 @@ def main():
                 tracks = radar.step(sim_t, swarm.get_active_positions())
                 cur_yaw_now = float(data.qpos[controller.q_yaw])
                 primary, secondary = pick_targets(tracks, forced_target_id, cur_yaw_now, controller.active_pod)
-                zenith_tgt = pick_zenith_threat(tracks)
+                dome_tgt = pick_dome_threat(tracks)
 
                 if primary is None or primary.track_id != last_primary_id:
                     opt_trim_yaw = 0.0
@@ -549,29 +550,29 @@ def main():
                         flashes.append(MuzzleFlashFX(fe2.tube_pos, fe2.launch_dir, sim_t))
                         sec_firing_until = sim_t + 0.25
 
-                # 3. Roof Zenith Top-Attack APS (defeats overhead > 28 deg blind-cone divers)
+                # 3. Roof DOME Top-Attack APS (defeats overhead > 28 deg blind-cone divers)
                 if (
                     (not sys_offline)
                     and fsm.doctrine == EngagementDoctrine.AUTO
                     and fsm.weapons_free
-                    and zenith_tgt is not None
+                    and dome_tgt is not None
                     and proj_mgr.can_fire_aps(sim_t)
                 ):
                     aps_sol = aps_solver.solve(
                         cfg.APS_ORIGIN,
-                        zenith_tgt.pos,
-                        zenith_tgt.vel,
+                        dome_tgt.pos,
+                        dome_tgt.vel,
                         wind_vel=wind_vec,
                         drag_k=cfg.PROJ_DRAG_K,
                         compensate_wind=wind_comp_on,
-                        target_acc=zenith_tgt.acc,
+                        target_acc=dome_tgt.acc,
                     )
                     if aps_sol.valid and aps_sol.in_envelope:
-                        fe_aps = proj_mgr.fire_aps(aps_sol.launch_dir, sim_t, target_id=zenith_tgt.track_id)
+                        fe_aps = proj_mgr.fire_aps(aps_sol.launch_dir, sim_t, target_id=dome_tgt.track_id)
                         if fe_aps is not None:
                             flashes.append(MuzzleFlashFX(fe_aps.tube_pos, fe_aps.launch_dir, sim_t, duration=0.07))
                             aps_firing_until = sim_t + 0.30
-                            aps_target_pos_3d = zenith_tgt.pos.copy()
+                            aps_target_pos_3d = dome_tgt.pos.copy()
 
                 proj_mgr.apply_aerodynamics(wind_vec, drag_k=cfg.PROJ_DRAG_K)
                 mujoco.mj_step(model, data)
@@ -589,7 +590,7 @@ def main():
                     else:
                         tag = f"T{h.drone_id}"
                     if h.pod == 0:
-                        src_tag = "ZENITH-APS"
+                        src_tag = "DOME-APS"
                         splash_text = f"APS SPLASH {tag} {h.range_m:.1f}m"
                     else:
                         src_tag = f"W{h.pod}" + (" [DUAL]" if h.pod != active_pod else "")
@@ -717,9 +718,9 @@ def main():
             if turret_state.active_pod == 2 or (frame_idx % 2 == 1):
                 renderer.update_scene(data, camera=cfg.CAM_WING2)
                 img2_raw = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
-            if zenith_tgt is not None or (frame_idx % 2 == 0):
-                renderer.update_scene(data, camera=cfg.CAM_ZENITH)
-                img_zen_raw = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
+            if dome_tgt is not None or (frame_idx % 2 == 0):
+                renderer.update_scene(data, camera=cfg.CAM_DOME)
+                img_dome_raw = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
 
             track_w1 = primary if turret_state.active_pod == 1 else secondary
             track_w2 = primary if turret_state.active_pod == 2 else secondary
@@ -776,10 +777,10 @@ def main():
             hud1_disp = cv2.resize(hud1, (POD_DISP_W, POD_DISP_H), interpolation=cv2.INTER_AREA)
             hud2_disp = cv2.resize(hud2, (POD_DISP_W, POD_DISP_H), interpolation=cv2.INTER_AREA)
 
-            zen_hud = vision.draw_zenith_hud(
+            zen_hud = vision.draw_dome_hud(
                 img_zen_raw, data, tracks,
                 aps_ammo=proj_mgr.aps_ammo,
-                aps_target_id=(zenith_tgt.track_id if zenith_tgt is not None else None),
+                aps_target_id=(dome_tgt.track_id if dome_tgt is not None else None),
                 aps_firing=aps_firing_now,
                 sim_time=now_sim, size=SQ_SIZE, emden_hp=emden_hp,
             )
