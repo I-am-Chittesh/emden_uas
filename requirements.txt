@@ -3,6 +3,3 @@ numpy>=1.26.0
 opencv-python-headless>=4.9.0
 onnxruntime>=1.19.0
 matplotlib>=3.8.0
-imageio>=2.34.0
-imageio-ffmpeg>=0.5.1
-gradio>=4.40.0
