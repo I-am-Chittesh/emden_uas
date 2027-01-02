@@ -49,7 +49,7 @@ def _draw_brackets(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, col: Tup
 
 
 class OpticalTracker:
-    """Stage 2 optical tracker (Wing YOLO26n/CV + Overhead Zenith EO Dome) + MIL-SPEC C2 HUD."""
+"""Stage 2 optical tracker (Wing YOLO26n/CV + Overhead Dome Cam) + C2 HUD."""
 
     def __init__(
         self,
@@ -68,9 +68,9 @@ class OpticalTracker:
             cfg.CAM_WING1: model.camera(cfg.CAM_WING1).id,
             cfg.CAM_WING2: model.camera(cfg.CAM_WING2).id,
         }
-        zid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cfg.CAM_ZENITH)
-        if zid >= 0:
-            self.cam_ids[cfg.CAM_ZENITH] = int(zid)
+        did = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cfg.CAM_DOME)
+        if did >= 0:
+            self.cam_ids[cfg.CAM_DOME] = int(did)
 
         self.focal_px = {
             name: (height * 0.5) / math.tan(math.radians(float(model.cam_fovy[cid]) * 0.5))
@@ -328,7 +328,7 @@ class OpticalTracker:
                     col = (38, 44, 48)
                 cv2.rectangle(img, (x, y), (x + cell, y + cell), col, -1)
 
-    def draw_zenith_hud(
+    def draw_dome_hud(
         self,
         frame_bgr: np.ndarray,
         data: mujoco.MjData,
@@ -340,7 +340,7 @@ class OpticalTracker:
         size: int = 270,
         emden_hp: int = cfg.EMDEN_MAX_HP,
     ) -> np.ndarray:
-        """Overhead 110 deg Zenith EO Dome view with 30/60 deg elevation rings & Roof APS status."""
+        """Overhead 110 deg Dome Cam view with 30/60 deg elevation rings & Dome APS status."""
         # Center-crop 4:3 frame into square dome view and resize cleanly
         fh, fw = frame_bgr.shape[:2]
         if fw > fh:
@@ -368,7 +368,7 @@ class OpticalTracker:
             elev_deg = math.degrees(math.atan2(float(rel[2]), max(math.hypot(float(rel[0]), float(rel[1])), 1e-4)))
             if elev_deg < 20.0:
                 continue
-            proj = self.project_point(data, cfg.CAM_ZENITH, tr.pos, img_w=size, img_h=size)
+            proj = self.project_point(data, cfg.CAM_DOME, tr.pos, img_w=size, img_h=size)
             if proj is None:
                 continue
             u, v, _ = proj
@@ -410,11 +410,11 @@ class OpticalTracker:
         else:
             st_txt, st_col = "CLEAR", (70, 235, 120)
 
-        cv2.putText(img, "ZENITH DOME", (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 235, 225), 1)
+        cv2.putText(img, "DOME CAM", (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 235, 225), 1)
         cv2.putText(img, st_txt, (size - 82, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, st_col, 2)
         cv2.putText(
             img,
-            f"ROOF APS: {aps_ammo}/{cfg.APS_MAG_CAPACITY}  (EL>28d)",
+            f"DOME APS: {aps_ammo}/{cfg.APS_MAG_CAPACITY}  (EL>28d)",
             (6, size - 7),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.36,

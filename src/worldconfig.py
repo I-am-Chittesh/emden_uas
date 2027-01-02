@@ -29,7 +29,7 @@ PITCH2_ACTUATOR = "pitch2_motor"
 
 CAM_WING1 = "cam_wing1"
 CAM_WING2 = "cam_wing2"
-CAM_ZENITH = "cam_zenith"
+CAM_DOME = "cam_dome"
 CAM_FPV = "cam_fpv"
 
 MUZZLE_WING1 = "muzzle_wing1"
@@ -56,7 +56,7 @@ MAX_YAW_ACCEL = 22.0
 MAX_PITCH_RATE = 5.2
 MAX_PITCH_ACCEL = 18.0
 AIM_SMOOTH_TAU_S = 0.045
-ZENITH_SINGULARITY_R_M = 1.8
+OVERHEAD_DEADZONE_R_M = 1.8
 LIMIT_MARGIN_RAD = 0.03
 
 MAX_DRONES = 6
@@ -117,7 +117,7 @@ MAX_TOF_S = 1.15
 POD_MIN_ELEV_DEG = -32.0
 POD_MAX_ELEV_DEG = 31.5
 
-# Roof Zenith Top-Attack Active Protection System (APS) for > 28 deg overhead blind-cone divers
+# Dome Top-Attack Active Protection System (APS) for > 28 deg overhead blind-cone divers
 APS_ORIGIN = np.array([0.0, 0.0, 0.58], dtype=np.float64)
 APS_MAG_CAPACITY = 6
 APS_MIN_ELEV_DEG = 28.0

@@ -61,7 +61,7 @@ class TurretState:
 
 
 class TurretController:
-    """Smooth 2nd-order profiled 3-DOF C-UAS turret controller with Zenith Singularity Guard."""
+"""Smooth 2nd-order profiled 3-DOF C-UAS turret controller with Overhead Deadzone Guard."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData):
         self.model = model
@@ -429,8 +429,8 @@ class TurretController:
             px, py = float(aim_use[0]), float(aim_use[1])
             horiz_r = math.hypot(px, py)
 
-            # Zenith Singularity Guard: stop violent 180 deg yaw flips when drone is directly overhead
-            if horiz_r < cfg.ZENITH_SINGULARITY_R_M:
+            # Overhead Deadzone Guard: stop violent 180 deg yaw flips when drone is directly overhead
+            if horiz_r < cfg.OVERHEAD_DEADZONE_R_M:
                 target_az = self._held_az
                 target_omega = 0.0
             else:
@@ -440,9 +440,9 @@ class TurretController:
                 if primary_vel is not None:
                     r2_xy = max(px * px + py * py, 2.2)
                     raw_omega = float((px * float(primary_vel[1]) - py * float(primary_vel[0])) / r2_xy)
-                    # Smooth taper as target approaches zenith cone
-                    zen_scale = float(np.clip((horiz_r - cfg.ZENITH_SINGULARITY_R_M) / 2.2, 0.0, 1.0))
-                    target_omega = raw_omega * zen_scale
+                    # Smooth taper as target approaches overhead dome cone
+                    dome_scale = float(np.clip((horiz_r - cfg.OVERHEAD_DEADZONE_R_M) / 2.2, 0.0, 1.0))
+                    target_omega = raw_omega * dome_scale
 
             pod = self._select_pod(target_az, cur_yaw, target_omega=target_omega, pod_ready=pod_ready)
 

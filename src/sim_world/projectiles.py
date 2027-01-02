@@ -19,7 +19,7 @@ class ProjectileSlot:
     qvel_adr: int
     mass: float
     active: bool = False
-    pod: int = 1                     # 1=Wing1, 2=Wing2, 0=Zenith Roof APS
+    pod: int = 1                     # 1=Wing1, 2=Wing2, 0=Dome APS
     target_id: Optional[int] = None
     is_aps: bool = False
     launch_time: float = 0.0
@@ -75,7 +75,7 @@ def _quat_from_z(z_dir: np.ndarray) -> np.ndarray:
 
 
 class ProjectileManager:
-    """Dual 6x6 wing pods + 6-charge Zenith Roof Top-Attack APS with wind drag & RF proximity airburst."""
+"""Dual 6x6 wing pods + 6-charge Dome Top-Attack APS with wind drag & RF proximity airburst."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, seed: int = 101):
         self.model = model
@@ -115,7 +115,7 @@ class ProjectileManager:
         self.last_fire_time: Dict[int, float] = {1: -1e9, 2: -1e9}
         self.min_fire_interval = 1.0 / cfg.FIRE_RATE_HZ
 
-        # Zenith Roof Top-Attack APS
+        # Dome Top-Attack APS
         self.aps_ammo: int = cfg.APS_MAG_CAPACITY
         self.last_aps_fire_time: float = -1e9
 
