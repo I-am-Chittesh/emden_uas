@@ -285,7 +285,7 @@ def main():
 
     img1_raw = np.zeros((cfg.RENDER_H, cfg.RENDER_W, 3), dtype=np.uint8)
     img2_raw = np.zeros((cfg.RENDER_H, cfg.RENDER_W, 3), dtype=np.uint8)
-    img_zen_raw = np.zeros((cfg.RENDER_H, cfg.RENDER_W, 3), dtype=np.uint8)
+    img_dom_raw = np.zeros((cfg.RENDER_H, cfg.RENDER_W, 3), dtype=np.uint8)
     img_fpv_raw = np.zeros((cfg.RENDER_H, cfg.RENDER_W, 3), dtype=np.uint8)
     frame_idx = 0
 
@@ -720,7 +720,7 @@ def main():
                 img2_raw = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
             if dome_tgt is not None or (frame_idx % 2 == 0):
                 renderer.update_scene(data, camera=cfg.CAM_DOME)
-                img_dome_raw = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
+                img_dom_raw = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
 
             track_w1 = primary if turret_state.active_pod == 1 else secondary
             track_w2 = primary if turret_state.active_pod == 2 else secondary
@@ -777,8 +777,8 @@ def main():
             hud1_disp = cv2.resize(hud1, (POD_DISP_W, POD_DISP_H), interpolation=cv2.INTER_AREA)
             hud2_disp = cv2.resize(hud2, (POD_DISP_W, POD_DISP_H), interpolation=cv2.INTER_AREA)
 
-            zen_hud = vision.draw_dome_hud(
-                img_zen_raw, data, tracks,
+            dome_hud = vision.draw_dome_hud(
+                img_dom_raw, data, tracks,
                 aps_ammo=proj_mgr.aps_ammo,
                 aps_target_id=(dome_tgt.track_id if dome_tgt is not None else None),
                 aps_firing=aps_firing_now,
@@ -817,7 +817,7 @@ def main():
                 emden_hp=emden_hp,
             )
             footer = vision.draw_c2_footer(total_w, fsm.doctrine, swarm.is_fpv_active())
-            console = np.vstack((header, np.hstack((hud1_disp, hud2_disp, zen_hud, ppi)), footer))
+            console = np.vstack((header, np.hstack((hud1_disp, hud2_disp, dome_hud, ppi)), footer))
             cv2.imshow(MAIN_WIN, console)
 
             if fpv_mode:
